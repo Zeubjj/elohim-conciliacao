@@ -1102,8 +1102,11 @@ th{background:var(--hdr);color:var(--on-hdr)!important;font-size:9.5px}
       <div class="fdimp-box"><strong>4. Diferenças de caixa</strong> (opcional)<br><span style="font-size:11px;color:var(--text-2)">Relatório de abertura e fechamento de caixa, com sangrias e suprimentos (.xlsx).</span><br><input type="file" id="fdimp-f-cx" accept=".xlsx,.xls" onchange="fdCarregarArquivos('cx',this)"></div>
       <div class="fdimp-box"><strong>5. Cupons cancelados</strong> (opcional)<br><span style="font-size:11px;color:var(--text-2)">Relatório de cupons cancelados do SWfast (.xlsx). Pode enviar vários.</span><br><input type="file" id="fdimp-f-can" accept=".xlsx,.xls" multiple onchange="fdCarregarArquivos('can',this)"></div>
     </div>
+    <div class="fdimp-box" style="margin-top:8px"><strong>6. Relatório do 99Food</strong> (opcional, só conferência)<br><span style="font-size:11px;color:var(--text-2)">"Dados do pedido" do 99Food (.xlsx). Confere com os cupons pagos em 99 ONLINE / 99 VOUCHER.</span><br><input type="file" id="fdimp-f-n99" accept=".xlsx,.xls" multiple onchange="fdCarregarArquivos('n99',this)"></div>
+    <div class="fdimp-box" style="margin-top:8px"><strong>7. Relatório do iFood</strong> (opcional, só conferência)<br><span style="font-size:11px;color:var(--text-2)">Relatório de pedidos do iFood (.xlsx). Confere com os cupons pagos em IFOOD ONLINE / IFOOD VOUCHER.</span><br><input type="file" id="fdimp-f-ifood" accept=".xlsx,.xls" multiple onchange="fdCarregarArquivos('ifood',this)"></div>
     <div id="fdimp-arq" style="margin:10px 0"></div>
     <div id="fdimp-prev"></div>
+    <div id="fdimp-apps"></div>
     <div style="margin-top:12px">
       <label class="form-label">Palavras que identificam BEBIDAS no nome do produto (separadas por vírgula)</label>
       <textarea id="fdimp-bebidas" rows="2" style="width:100%;font-size:11px" onchange="fdRecalcularImportacao()"></textarea>
@@ -7594,13 +7597,124 @@ function fdParseCupons(rows) {
     if (modo === 'pag') {
       if (vals.length >= 2) { const v = _fdNumBR(vals[1]); if (!isNaN(v)) cur.pag.push({ forma: String(vals[0]), valor: v }); }
     } else if (modo === 'item') {
-      if (/^\d{2}\/\d{2}\/\d{2}/.test(t) && vals.length >= 5) { const v = _fdNumBR(vals[4]); if (!isNaN(v)) cur.itens.push({ prod: String(vals[1]), total: v }); }
+      if (/^\d{2}\/\d{2}\/\d{2}/.test(t) && vals.length >= 5) { const v = _fdNumBR(vals[4]); if (!isNaN(v)) cur.itens.push({ prod: String(vals[1]), total: v, dh: t }); }
     }
   }
   return { cupons, cabecalho };
 }
 
 // Getnet: texto do CSV -> { tipo, linhas }
+
+// ── Conferência com 99Food e iFood (só confere; não grava no Fechamento) ──
+function _fdMinutos(iso, hhmmss) { // 'AAAA-MM-DD' + 'HH:MM[:SS]' -> minutos desde 1970 (sem fuso)
+  const m = String(hhmmss || '00:00').split(':').map(Number);
+  return Math.floor(Date.parse(iso + 'T00:00:00Z') / 60000) + (m[0] || 0) * 60 + (m[1] || 0) + (m[2] || 0) / 60;
+}
+function _fdDtBR(txt) { // 'dd/mm/aaaa hh:mm[:ss]' ou 'aaaa-mm-dd hh:mm[:ss]' -> { data, hora }
+  const s = String(txt || '').trim();
+  let m = s.match(/(\d{2})\/(\d{2})\/(\d{4})[ T]+(\d{2}:\d{2}(?::\d{2})?)/); if (m) return { data: `${m[3]}-${m[2]}-${m[1]}`, hora: m[4] };
+  m = s.match(/(\d{4})-(\d{2})-(\d{2})[ T]+(\d{2}:\d{2}(?::\d{2})?)/); return m ? { data: `${m[1]}-${m[2]}-${m[3]}`, hora: m[4] } : null;
+}
+function fdParse99(rows) {
+  const ih = rows.findIndex(r => (r || []).some(c => _fdSemAcento(c) === 'HORARIO DO PEDIDO'));
+  if (ih < 0) return { pedidos: [], loja: '' };
+  const cab = rows[ih].map(_fdSemAcento), col = n => cab.indexOf(n);
+  const iT = col('HORARIO DO PEDIDO'), iC = col('HORARIO DO CANCELAMENTO'), iP = col('PRECO ORIGINAL DO ITEM'), iR = col('RECEITA DE VENDAS'), iId = col('ID DO PEDIDO'), iL = col('NOME DO ESTABELECIMENTO');
+  const out = []; let loja = '';
+  for (let i = ih + 1; i < rows.length; i++) {
+    const r = rows[i]; const d = _fdDtBR(r[iT]); const preco = _fdNumBR(r[iP]); if (!d || isNaN(preco)) continue;
+    if (!loja && iL >= 0) loja = String(r[iL] || '');
+    out.push({ id: String(r[iId] || i), data: d.data, hora: d.hora, min: _fdMinutos(d.data, d.hora), vals: [preco, _fdNumBR(r[iR])].filter(v => !isNaN(v)), cancelado: String(r[iC] || '').trim() !== '' });
+  }
+  return { pedidos: out, loja };
+}
+function fdParseIfoodRel(rows) {
+  const ih = rows.findIndex(r => (r || []).some(c => _fdSemAcento(c) === 'ID COMPLETO DO PEDIDO'));
+  if (ih < 0) return { pedidos: [], loja: '' };
+  const cab = rows[ih].map(_fdSemAcento), col = n => cab.findIndex(c => c.startsWith(n));
+  const iT = col('DATA E HORA DO PEDIDO'), iS = col('STATUS FINAL'), iV = col('VALOR DOS ITENS'), iTot = col('TOTAL PAGO PELO CLIENTE'), iId = col('ID COMPLETO'), iL = col('NOME DA LOJA');
+  const out = []; let loja = '';
+  for (let i = ih + 1; i < rows.length; i++) {
+    const r = rows[i]; const d = _fdDtBR(r[iT]); const v = _fdNumBR(r[iV]); if (!d || isNaN(v)) continue;
+    if (!loja && iL >= 0) loja = String(r[iL] || '');
+    const tot = _fdNumBR(r[iTot]);
+    out.push({ id: String(r[iId] || i), data: d.data, hora: d.hora, min: _fdMinutos(d.data, d.hora), vals: [v, tot].filter(x => !isNaN(x)), cancelado: !/CONCLU/.test(_fdSemAcento(r[iS])) });
+  }
+  return { pedidos: out, loja };
+}
+// Cada cupom pago em 99 (ou iFood) vira uma linha com a soma das formas; casa com um pedido do relatório pelo valor e pelo horário.
+function fdConferirApp(app) { // app: 'n99' | 'ifood'
+  const ehApp = f => app === 'n99' ? /^99\b/.test(_fdSemAcento(f).trim()) : _fdSemAcento(f).trim().startsWith('IFOOD');
+  const cupons = [];
+  _fdImp.cupons.forEach(c => {
+    const v = _fdR2(c.pag.filter(p => ehApp(p.forma)).reduce((s, p) => s + p.valor, 0)); if (v <= 0 || !c.data) return;
+    const alt = [c.total, _fdR2((c.itens || []).reduce((t, i) => t + i.total, 0))].filter(x => x != null && x > 0); // outras formas de o PDV registrar o mesmo pedido
+    let min = _fdMinutos(c.data, c.horaSeg || c.hora), porProduto = false;
+    const pm = ((c.itens && c.itens[0] && c.itens[0].dh) || '').match(/^(\d{2})\/(\d{2})\/(\d{2})\s+(\d{2}:\d{2})/);
+    if (app === 'ifood' && pm) { min = _fdMinutos(`20${pm[3]}-${pm[2]}-${pm[1]}`, pm[4]); porProduto = true; } // iFood é lançado em lote: vale o horário do primeiro produto, não o do fechamento
+    cupons.push({ data: c.data, hora: c.horaSeg || c.hora, n: c.n, valor: v, alt, min, porProduto });
+  });
+  const pedidos = _fdImp[app].filter(p => !p.cancelado).sort((a, b) => a.min - b.min);
+  const usados = new Set(), casados = [], semPedido = [];
+  const dentro = (d, c) => c.porProduto ? Math.abs(d) <= 45 : (d >= -10 && d <= 120); // 99: o cupom é fechado depois do pedido
+  cupons.sort((a, b) => a.min - b.min).forEach(c => {
+    let melhor = null;
+    pedidos.forEach((p, i) => { if (usados.has(i)) return; const d = c.min - p.min; if (!dentro(d, c)) return; if (!p.vals.some(v => Math.abs(v - c.valor) < 0.011 || c.alt.some(a => Math.abs(v - a) < 0.011))) return; if (!melhor || Math.abs(d) < Math.abs(melhor.d)) melhor = { i, d }; });
+    if (melhor) { usados.add(melhor.i); casados.push({ c, p: pedidos[melhor.i] }); } else semPedido.push(c);
+  });
+  // segunda passada: sobras com horário próximo (até 45 min) mas valor diferente = divergência a verificar
+  const diverg = []; const semP2 = [];
+  semPedido.forEach(c => {
+    let melhor = null;
+    pedidos.forEach((p, i) => { if (usados.has(i)) return; const d = c.min - p.min; if (c.porProduto ? Math.abs(d) > 45 : (d < -10 || d > 45)) return; if (!melhor || Math.abs(d) < Math.abs(melhor.d)) melhor = { i, d }; });
+    if (melhor) { usados.add(melhor.i); diverg.push({ c, p: pedidos[melhor.i] }); } else semP2.push(c);
+  });
+  const diasCupom = new Set(_fdImp.cupons.map(c => c.data));
+  const semCupom = [], foraCupons = [];
+  pedidos.forEach((p, i) => { if (usados.has(i)) return; (diasCupom.has(p.data) ? semCupom : foraCupons).push(p); });
+  return { app, cupons, pedidos, casados, diverg, semPedido: semP2, semCupom, foraCupons };
+}
+function fdRenderApps() {
+  const el = document.getElementById('fdimp-apps'); if (!el) return;
+  const ap = [['n99', '99Food'], ['ifood', 'iFood']].filter(([k]) => _fdImp[k] && _fdImp[k].length && _fdImp.cupons.length);
+  if (!ap.length) { el.innerHTML = ''; return; }
+  const dBR = iso => iso.split('-').reverse().join('/'), brl = v => _fdR2(v).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  const soma = a => a.reduce((s, x) => s + (x.valor != null ? x.valor : (x.vals ? x.vals[0] : 0)), 0);
+  let html = '<h4 style="margin:14px 0 6px">Conferência com 99Food e iFood</h4>';
+  window._fdAppsRes = {};
+  ap.forEach(([k, nome]) => {
+    const r = fdConferirApp(k); window._fdAppsRes[k] = r;
+    const tab = (tit, arr, cols) => arr.length ? `<details style="margin:4px 0"><summary style="cursor:pointer;font-size:12px"><b>${tit}</b>: ${arr.length}</summary><table style="font-size:11px;margin-top:4px"><tr>${cols.map(c => `<th style="text-align:left;padding:2px 8px">${c[0]}</th>`).join('')}</tr>${arr.slice(0, 60).map(x => `<tr>${cols.map(c => `<td style="padding:2px 8px">${c[1](x)}</td>`).join('')}</tr>`).join('')}</table>${arr.length > 60 ? `<div style="font-size:11px">… e mais ${arr.length - 60} (todos no Excel)</div>` : ''}</details>` : '';
+    const cC = [['Dia', x => dBR(x.data)], ['Hora', x => (x.hora || '').slice(0, 5)], ['Cupom', x => x.n], ['Valor no cupom', x => brl(x.valor)]];
+    const cP = [['Dia', x => dBR(x.data)], ['Hora', x => x.hora.slice(0, 5)], ['Valor no relatório', x => brl(x.vals[0])]];
+    const cD = [['Dia', x => dBR(x.c.data)], ['Cupom', x => x.c.n + ' ' + x.c.hora.slice(0, 5)], ['Valor no cupom', x => brl(x.c.valor)], ['Pedido', x => x.p.hora.slice(0, 5)], ['Valor no relatório', x => brl(x.p.vals[0])], ['Diferença', x => brl(x.c.valor - x.p.vals[0])]];
+    html += `<div style="border:1px solid var(--border);border-radius:8px;padding:10px;margin:8px 0"><b>${nome}</b>
+      <div style="font-size:12px;margin:4px 0">Cupons pagos em ${nome}: ${r.cupons.length} (${brl(soma(r.cupons))}) · Pedidos concluídos no relatório: ${r.pedidos.length} (${brl(r.pedidos.reduce((s, p) => s + p.vals[0], 0))}) · Conferidos: <b>${r.casados.length}</b></div>
+      ${tab('Cupom sem pedido no relatório (pagamento lançado no PDV, pedido não encontrado)', r.semPedido, cC)}
+      ${tab('Pedido sem cupom (pedido existe, venda não passou no PDV)', r.semCupom, cP)}
+      ${tab('Valor diferente (mesmo horário, valores não batem)', r.diverg, cD)}
+      ${r.foraCupons.length ? `<div style="font-size:11px;color:var(--text-2)">${r.foraCupons.length} pedidos em dias sem nenhum cupom importado (provável falta de cupons desses dias; não contados como erro).</div>` : ''}
+    </div>`;
+  });
+  html += '<button class="btn btn-ghost" onclick="fdBaixarApps()">Baixar conferência em Excel</button>';
+  el.innerHTML = html;
+}
+function fdBaixarApps() {
+  const R = window._fdAppsRes || {}, wb = XLSX.utils.book_new();
+  Object.keys(R).forEach(k => {
+    const r = R[k], nome = k === 'n99' ? '99Food' : 'iFood';
+    const aoa = [['Situação', 'Dia', 'Hora cupom', 'Cupom', 'Valor cupom', 'Hora pedido', 'Valor pedido', 'Diferença']];
+    const d = iso => iso.split('-').reverse().join('/');
+    r.casados.forEach(x => aoa.push(['Conferido', d(x.c.data), x.c.hora, x.c.n, x.c.valor, x.p.hora, x.p.vals[0], _fdR2(x.c.valor - x.p.vals[0])]));
+    r.diverg.forEach(x => aoa.push(['Valor diferente', d(x.c.data), x.c.hora, x.c.n, x.c.valor, x.p.hora, x.p.vals[0], _fdR2(x.c.valor - x.p.vals[0])]));
+    r.semPedido.forEach(x => aoa.push(['Cupom sem pedido', d(x.data), x.hora, x.n, x.valor, '', '', '']));
+    r.semCupom.forEach(p => aoa.push(['Pedido sem cupom', d(p.data), '', '', '', p.hora, p.vals[0], '']));
+    r.foraCupons.forEach(p => aoa.push(['Pedido em dia sem cupons importados', d(p.data), '', '', '', p.hora, p.vals[0], '']));
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), nome);
+  });
+  XLSX.writeFile(wb, `conferencia-99-ifood-${_fdLoja}.xlsx`);
+}
+
 function fdGetnetXlsx(wb) {
   const res = [];
   wb.SheetNames.forEach(nome => {
@@ -7910,10 +8024,10 @@ function fdMontarImportacao({ cupons, getnet, ofx, bebidasLista, caixa, cancelad
 }
 
 // ── Tela de importação ──
-let _fdImp = { cupons: [], cabCupons: '', getnet: [], ofx: null, caixa: [], cancelados: [], resultado: null, nomes: [] };
+let _fdImp = { cupons: [], cabCupons: '', getnet: [], ofx: null, caixa: [], cancelados: [], n99: [], ifood: [], resultado: null, nomes: [] };
 function fdAbrirImportacao() {
   if (_fdLoja === 'GRUPO') { mostrarToast('Escolha uma loja (não "GRUPO") antes de importar', 'erro'); return; }
-  _fdImp = { cupons: [], cabCupons: '', getnet: [], ofx: null, caixa: [], cancelados: [], resultado: null, nomes: [] };
+  _fdImp = { cupons: [], cabCupons: '', getnet: [], ofx: null, caixa: [], cancelados: [], n99: [], ifood: [], resultado: null, nomes: [] };
   document.getElementById('fdimp-loja').textContent = _fdLoja;
   document.getElementById('fdimp-bebidas').value = (S.fdConfig?.bebidasLista || FD_BEBIDAS_PADRAO).replace(/\s*MILKSHAKE\s*,?/gi, '');
   document.getElementById('fdimp-over').checked = false;
@@ -7956,6 +8070,15 @@ async function fdCarregarArquivos(tipo, input) {
           _fdImp.getnet = _fdImp.getnet.filter(x => x.tipo !== g.tipo); _fdImp.getnet.push(g);
         });
         msg = `✅ ${f.name}: Getnet ${gs.map(g => g.tipo + ' ' + g.linhas.length).join(', ')}`;
+      } else if (tipo === 'n99' || tipo === 'ifood') {
+        const wb = XLSX.read(new Uint8Array(buf), { type: 'array', dense: true });
+        const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
+        const r = tipo === 'n99' ? fdParse99(rows) : fdParseIfoodRel(rows);
+        if (!r.pedidos.length) throw new Error('não reconheci como relatório do ' + (tipo === 'n99' ? '99Food' : 'iFood') + ' (cabeçalho ou linhas não encontrados)');
+        const ja = new Set(_fdImp[tipo].map(x => x.id));
+        const novos = r.pedidos.filter(x => !ja.has(x.id));
+        _fdImp[tipo].push(...novos);
+        msg = `✅ ${f.name}: ${novos.length} pedidos de ${r.loja || 'loja não identificada'}` + (novos.length < r.pedidos.length ? ` (${r.pedidos.length - novos.length} repetidos ignorados)` : '');
       } else if (tipo === 'cx' || tipo === 'can') {
         const wb = XLSX.read(new Uint8Array(buf), { type: 'array', dense: true });
         const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
@@ -7979,6 +8102,7 @@ async function fdCarregarArquivos(tipo, input) {
       st.querySelector(`[data-f="${CSS.escape(f.name)}"]`).textContent = msg;
     }
     fdRecalcularImportacao();
+    fdRenderApps();
   } catch (e) {
     console.warn('Importação:', e);
     st.insertAdjacentHTML('beforeend', `<div class="fdimp-l" style="color:var(--red)">❌ ${e.message || e}</div>`);
