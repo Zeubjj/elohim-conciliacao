@@ -1066,6 +1066,7 @@ th{background:var(--hdr);color:var(--on-hdr)!important;font-size:9.5px}
       <label class="form-label" for="fd-tol">Tolerância da diferença (R$ por dia)</label>
       <input type="text" id="fd-tol" onchange="fdSetTolerancia(this.value)" style="width:90px;padding:6px 9px;border:1px solid var(--border);border-radius:6px;font-size:12px;text-align:right">
     </div>
+    <div id="fd-status" style="font-size:12px;font-weight:600;color:#15803d;align-self:center" aria-live="polite">Gravação automática ativa</div>
     <button class="btn btn-gold" id="fd-btn-imp" onclick="fdAbrirImportacao()" style="margin-left:auto">⬆ Importar SWfast / Getnet</button>
     <button class="btn btn-ghost" onclick="fdAbrirHistorico()">📋 Histórico de verificações</button>
     <button class="btn btn-ghost" onclick="fdExportarExcel()">⬇ Exportar Excel</button>
@@ -7404,8 +7405,28 @@ const FD_COLS = [
 ];
 const FD_DB = { cartaoAlim: 'cartao_alim' }; // nomes que mudam entre o app e o banco
 
-let _fdLoja = 'GRUPO';
-let _fdMes = (() => { const d = new Date(); return new Date(d - d.getTimezoneOffset()*60000).toISOString().slice(0,7); })();
+let _fdLoja = (() => { try { const l = localStorage.getItem('fd_loja'); return (l && l !== 'GRUPO' && typeof LOJAS_FISICAS !== 'undefined' && LOJAS_FISICAS.includes(l)) ? l : 'GRUPO'; } catch (e) { return 'GRUPO'; } })();
+let _fdMes = (() => { try { const m = localStorage.getItem('fd_mes'); if (m && /^\d{4}-\d{2}$/.test(m)) return m; } catch (e) {} const d = new Date(); return new Date(d - d.getTimezoneOffset()*60000).toISOString().slice(0,7); })();
+function _fdLembrarVisao() { try { localStorage.setItem('fd_loja', _fdLoja); localStorage.setItem('fd_mes', _fdMes); } catch (e) {} }
+let _fdTimers = new Map();
+function _fdStatus(estado) {
+  const el = document.getElementById('fd-status'); if (!el) return;
+  const hh = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  const m = { salvando: ['#b45309', 'Salvando...'], salvo: ['#15803d', 'Salvo às ' + hh], erro: ['#b91c1c', 'NÃO salvo: sem conexão ou erro. Não feche esta aba.'] }[estado];
+  if (m) { el.style.color = m[0]; el.textContent = m[1]; }
+}
+function fdAutoSalvar(el) {
+  const t = _fdTimers.get(el); if (t) clearTimeout(t);
+  _fdStatus('salvando');
+  _fdTimers.set(el, setTimeout(() => { _fdTimers.delete(el); fdSalvarCampo(el, true); }, 1500));
+}
+function fdGravarPendentes() {
+  _fdTimers.forEach((t, el) => { clearTimeout(t); try { fdSalvarCampo(el, true); } catch (e) {} });
+  _fdTimers.clear();
+  _fdDirty.forEach((campos, key) => { if (campos.size && S.fechamentoDiario[key]) upsertFechamentoSupabase(S.fechamentoDiario[key]); });
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') fdGravarPendentes(); });
+window.addEventListener('pagehide', fdGravarPendentes);
 const _fdDirty = new Map(); // chave -> Set de campos alterados aqui e ainda não confirmados na nuvem
 
 const _fdKey = (loja, data) => `${loja}_${data}`;
@@ -7499,7 +7520,8 @@ async function upsertFechamentoSupabase(r) {
   if (!_fdDirty.has(key)) _fdDirty.set(key, new Set());
   const campos = Array.from(_fdDirty.get(key));
   if (!campos.length) return;
-  if (!_sessaoValida()) return; // continua marcado como pendente
+  if (!_sessaoValida()) { _fdStatus('erro'); return; } // continua marcado como pendente
+  _fdStatus('salvando');
   // Envia só os campos alterados: duas pessoas editando colunas diferentes do mesmo dia não se sobrescrevem
   const instantaneo = {};
   campos.forEach(c => { instantaneo[c] = r[c]; });
@@ -7511,8 +7533,10 @@ async function upsertFechamentoSupabase(r) {
       console.warn('Erro ao salvar Fechamento Diário no Supabase:', error);
       mostrarToast('⚠️ Fechamento NÃO sincronizado: ' + (error.message || error.code || 'erro desconhecido'), 'erro');
       _marcarSyncStatus(false, 'Falha ao gravar Fechamento Diário: ' + error.message);
+      _fdStatus('erro');
     } else {
       _marcarSyncStatus(true);
+      _fdStatus('salvo');
       const sujos = _fdDirty.get(key);
       if (sujos) {
         campos.forEach(c => { if (r[c] === instantaneo[c]) sujos.delete(c); }); // só limpa o que não mudou durante o envio
@@ -7523,6 +7547,7 @@ async function upsertFechamentoSupabase(r) {
     console.warn('Falha de conexão ao salvar Fechamento Diário:', e);
     _avisarFalhaRede('o fechamento de ' + r.loja + ' em ' + r.data.split('-').reverse().join('/'));
     _marcarSyncStatus(false, 'Falha de conexão ao gravar Fechamento Diário');
+    _fdStatus('erro');
   }
 }
 
@@ -8440,8 +8465,9 @@ function shIniciar() { // chamado uma vez depois do login e do primeiro carregam
 }
 
 // ── Digitação ──
-function fdSalvarCampo(el) {
+function fdSalvarCampo(el, quieto) {
   if (_fdLoja === 'GRUPO') return;
+  const _t = _fdTimers.get(el); if (_t) { clearTimeout(_t); _fdTimers.delete(el); }
   const dia = Number(el.dataset.dia), campo = el.dataset.campo;
   const data = `${_fdMes}-${_fdPad(dia)}`;
   const key = _fdKey(_fdLoja, data);
@@ -8450,12 +8476,12 @@ function fdSalvarCampo(el) {
     r.obs = el.value.trim();
   } else if (campo === 'clientes') {
     r.clientes = Math.max(0, parseInt(el.value, 10) || 0);
-    el.value = r.clientes || '';
+    if (!quieto) el.value = r.clientes || '';
   } else {
     let v = parseValOrc(el.value);
     if (v < 0) { v = 0; mostrarToast('Valores negativos não são aceitos neste campo', 'erro'); }
     r[campo] = v;
-    el.value = v ? fmtOrc(v) : '';
+    if (!quieto) el.value = v ? fmtOrc(v) : '';
   }
   S.fechamentoDiario[key] = r;
   if (!_fdDirty.has(key)) _fdDirty.set(key, new Set());
@@ -8482,6 +8508,7 @@ function fdSetTolerancia(v) {
 
 // ── Tela ──
 function renderFechamento() {
+  _fdLembrarVisao();
   document.getElementById('fd-loja').value = _fdLoja;
   document.getElementById('fd-mes').value = _fdMes;
   document.getElementById('fd-tol').value = fmtOrc(S.fdConfig?.tolerancia ?? 5);
@@ -8499,9 +8526,9 @@ function renderFechamento() {
     FD_COLS.forEach(c => {
       if (c.t === 'calc') h += `<td class="mono fd-calc" data-calc="${c.k}"></td>`;
       else if (c.t === 'obs') h += ro ? `<td data-ro="obs" style="text-align:left;max-width:160px;overflow:hidden;text-overflow:ellipsis"></td>`
-        : `<td><input class="fd-in fd-obs" type="text" data-dia="${d}" data-campo="obs" onchange="fdSalvarCampo(this)" maxlength="200"></td>`;
+        : `<td><input class="fd-in fd-obs" type="text" data-dia="${d}" data-campo="obs" oninput="fdAutoSalvar(this)" onchange="fdSalvarCampo(this)" maxlength="200"></td>`;
       else if (ro) h += `<td class="mono" data-ro="${c.k}"></td>`;
-      else h += `<td><input class="fd-in" inputmode="${c.k === 'clientes' ? 'numeric' : 'decimal'}" data-dia="${d}" data-campo="${c.k}" onchange="fdSalvarCampo(this)" onfocus="this.select()"></td>`;
+      else h += `<td><input class="fd-in" inputmode="${c.k === 'clientes' ? 'numeric' : 'decimal'}" data-dia="${d}" data-campo="${c.k}" oninput="fdAutoSalvar(this)" onchange="fdSalvarCampo(this)" onfocus="this.select()"></td>`;
     });
     h += '</tr>';
   }
