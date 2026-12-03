@@ -1096,7 +1096,7 @@ th{background:var(--hdr);color:var(--on-hdr)!important;font-size:9.5px}
     <style>.fdimp-l{font-size:11px;margin:2px 0}.fdimp-box{border:1px dashed var(--border);border-radius:8px;padding:8px 10px;font-size:12px}</style>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px">
       <div class="fdimp-box"><strong>1. Cupons do SWfast</strong> (obrigatório)<br><span style="font-size:11px;color:var(--text-2)">Relatório "Cupons" em .xlsx. Pode enviar vários períodos juntos.</span><br><input type="file" id="fdimp-f-cup" accept=".xlsx,.xls" multiple onchange="fdCarregarArquivos('cup',this)"></div>
-      <div class="fdimp-box"><strong>2. Extratos da Getnet</strong><br><span style="font-size:11px;color:var(--text-2)">Os .csv de cartão e voucher (o de PIX é opcional).</span><br><input type="file" id="fdimp-f-get" accept=".csv" multiple onchange="fdCarregarArquivos('get',this)"></div>
+      <div class="fdimp-box"><strong>2. Extratos da Getnet</strong><br><span style="font-size:11px;color:var(--text-2)">Os .csv ou .xlsx de cartão e voucher (o de PIX é opcional). Pode escolher vários de uma vez.</span><br><input type="file" id="fdimp-f-get" accept=".csv,.xlsx,.xls" multiple onchange="fdCarregarArquivos('get',this)"></div>
       <div class="fdimp-box"><strong>3. Extrato do Santander</strong> (opcional)<br><span style="font-size:11px;color:var(--text-2)">Arquivo .ofx. Só para conferir o PIX do autoatendimento.</span><br><input type="file" id="fdimp-f-ofx" accept=".ofx" onchange="fdCarregarArquivos('ofx',this)"></div>
       <div class="fdimp-box"><strong>4. Diferenças de caixa</strong> (opcional)<br><span style="font-size:11px;color:var(--text-2)">Relatório de abertura e fechamento de caixa, com sangrias e suprimentos (.xlsx).</span><br><input type="file" id="fdimp-f-cx" accept=".xlsx,.xls" onchange="fdCarregarArquivos('cx',this)"></div>
       <div class="fdimp-box"><strong>5. Cupons cancelados</strong> (opcional)<br><span style="font-size:11px;color:var(--text-2)">Relatório de cupons cancelados do SWfast (.xlsx). Pode enviar vários.</span><br><input type="file" id="fdimp-f-can" accept=".xlsx,.xls" multiple onchange="fdCarregarArquivos('can',this)"></div>
@@ -7533,7 +7533,7 @@ window.addEventListener('beforeunload', e => {
 });
 
 // ── Importação: cupons SWfast + extratos Getnet + extrato Santander (OFX) ──
-const FD_BEBIDAS_PADRAO = 'COCA, SUCO, CHOPP, AGUA, CERVEJA, GUARANA, FANTA, SPRITE, DEL VALLE, CHA , CAFE, MILKSHAKE, DETOX, REFRI, H2O, PEPSI, HEINEKEN, STELLA, BRAHMA, SKOL, VINHO, DRINK, CAIPIR, ENERGETICO, LIMONADA';
+const FD_BEBIDAS_PADRAO = 'COCA, SUCO, CHOPP, AGUA, CERVEJA, GUARANA, FANTA, SPRITE, DEL VALLE, CHA , CAFE, DETOX, REFRI, H2O, PEPSI, HEINEKEN, STELLA, BRAHMA, SKOL, VINHO, DRINK, CAIPIR, ENERGETICO, LIMONADA';
 const _fdSemAcento = s => String(s == null ? '' : s).normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase();
 const _fdCents = v => Math.round((Number(v) || 0) * 100);
 function _fdNumBR(v) { // "1.234,56" ou número -> número; NaN se não for número
@@ -7576,12 +7576,25 @@ function fdParseCupons(rows) {
 }
 
 // Getnet: texto do CSV -> { tipo, linhas }
+function fdGetnetXlsx(wb) {
+  const res = [];
+  wb.SheetNames.forEach(nome => {
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[nome], { header: 1, defval: '', raw: true });
+    const ih = rows.findIndex(r => (r || []).some(c => /^DATA( DA| \/ ?HORA DA|\/HORA DA) VENDA/.test(_fdSemAcento(c).trim())));
+    if (ih < 0) return;
+    const txt = rows.slice(ih).map(r => r.map(c => typeof c === 'number' ? String(c).replace('.', ',') : String(c).replace(/[;\r\n]/g, ' ')).join(';')).join('\n');
+    const g = fdParseGetnet(txt);
+    if (g && g.linhas.length) res.push(g);
+  });
+  return res;
+}
+
 function fdParseGetnet(texto) {
   const linhas = texto.split(/\r?\n/).filter(l => l.trim());
   if (linhas.length < 2) return null;
   const cab = linhas[0].split(';').map(_fdSemAcento);
   const col = pref => cab.findIndex(c => c.startsWith(pref));
-  const iData = col('DATA/HORA DA VENDA'), iStatus = col('STATUS'), iRazao = col('RAZAO SOCIAL');
+  const iData = col('DATA/HORA DA VENDA') >= 0 ? col('DATA/HORA DA VENDA') : col('DATA DA VENDA'), iStatus = col('STATUS'), iRazao = col('RAZAO SOCIAL');
   let tipo = null, iValor = -1;
   if (col('VALOR BRUTO') >= 0 && col('MODALIDADE') >= 0) { tipo = 'cartao'; iValor = col('VALOR BRUTO'); }
   else if (col('INSTITUICAO') >= 0) { tipo = 'pix'; iValor = col('VALOR DA VENDA'); }
@@ -7877,7 +7890,7 @@ function fdAbrirImportacao() {
   if (_fdLoja === 'GRUPO') { mostrarToast('Escolha uma loja (não "GRUPO") antes de importar', 'erro'); return; }
   _fdImp = { cupons: [], cabCupons: '', getnet: [], ofx: null, caixa: [], cancelados: [], resultado: null, nomes: [] };
   document.getElementById('fdimp-loja').textContent = _fdLoja;
-  document.getElementById('fdimp-bebidas').value = S.fdConfig?.bebidasLista || FD_BEBIDAS_PADRAO;
+  document.getElementById('fdimp-bebidas').value = (S.fdConfig?.bebidasLista || FD_BEBIDAS_PADRAO).replace(/\s*MILKSHAKE\s*,?/gi, '');
   document.getElementById('fdimp-over').checked = false;
   document.getElementById('fdimp-arq').innerHTML = '';
   document.getElementById('fdimp-prev').innerHTML = '';
@@ -7908,12 +7921,16 @@ async function fdCarregarArquivos(tipo, input) {
         _fdImp.cupons.push(...novos);
         msg = `✅ ${f.name}: ${novos.length} cupons` + (novos.length < r.cupons.length ? ` (${r.cupons.length - novos.length} repetidos ignorados)` : '');
       } else if (tipo === 'get') {
-        const g = fdParseGetnet(new TextDecoder('windows-1252').decode(buf));
-        if (!g) throw new Error('não reconheci como extrato da Getnet (cartão, PIX ou voucher)');
-        const outras = _fdLojaNoTexto(g.razao);
-        if (outras.length && !outras.includes(_fdLoja)) throw new Error(`este extrato é de ${outras.join('/')}, e a loja escolhida é ${_fdLoja}`);
-        _fdImp.getnet = _fdImp.getnet.filter(x => x.tipo !== g.tipo); _fdImp.getnet.push(g);
-        msg = `✅ ${f.name}: Getnet ${g.tipo}, ${g.linhas.length} transações`;
+        const gs = /\.xlsx?$/i.test(f.name)
+          ? fdGetnetXlsx(XLSX.read(new Uint8Array(buf), { type: 'array', dense: true }))
+          : [fdParseGetnet(new TextDecoder('windows-1252').decode(buf))].filter(Boolean);
+        if (!gs.length) throw new Error('não reconheci como extrato da Getnet (cartão, PIX ou voucher)');
+        gs.forEach(g => {
+          const outras = _fdLojaNoTexto(g.razao);
+          if (outras.length && !outras.includes(_fdLoja)) throw new Error(`este extrato é de ${outras.join('/')}, e a loja escolhida é ${_fdLoja}`);
+          _fdImp.getnet = _fdImp.getnet.filter(x => x.tipo !== g.tipo); _fdImp.getnet.push(g);
+        });
+        msg = `✅ ${f.name}: Getnet ${gs.map(g => g.tipo + ' ' + g.linhas.length).join(', ')}`;
       } else if (tipo === 'cx' || tipo === 'can') {
         const wb = XLSX.read(new Uint8Array(buf), { type: 'array', dense: true });
         const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
