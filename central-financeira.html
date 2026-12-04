@@ -649,6 +649,7 @@ th{background:var(--hdr);color:var(--on-hdr)!important;font-size:9.5px}
     <button class="itab" onclick="showDRE('consolidado',this)">Consolidado Grupo</button>
     <button class="itab" onclick="showDRE('mc',this)">Margem de Contribuição</button>
     <button class="itab" onclick="showDRE('pe',this)">Ponto de Equilíbrio</button>
+    <button class="itab" onclick="showDRE('historico',this)">Histórico</button>
   </div>
 
   <div id="painel-dre-cards"><div class="alert an"><span class="aicon">📊</span><div>Selecione a loja, importe o DRE ou adicione manualmente acima.</div></div></div>
@@ -657,6 +658,7 @@ th{background:var(--hdr);color:var(--on-hdr)!important;font-size:9.5px}
   <div id="painel-dre-consolidado" style="display:none"></div>
   <div id="painel-dre-mc" style="display:none"></div>
   <div id="painel-dre-pe" style="display:none"></div>
+  <div id="painel-dre-historico" style="display:none"></div>
 </div>
 
 <div class="page" id="page-fluxo">
@@ -2237,6 +2239,7 @@ function processDRESWFest(rows, nomeForcado) {
   if (idx >= 0) S.dre[idx] = entrada; else S.dre.push(entrada);
   renderDRE(); renderKPIs(); updateDashboard();
   if (typeof salvarTudo === 'function') salvarTudo();
+  if (typeof dreHistGuardar === 'function') dreHistGuardar(entrada);
 }
 
 function addDREManual() {
@@ -2264,10 +2267,11 @@ function addDREManual() {
   if (idx >= 0) S.dre[idx] = entry; else S.dre.push(entry);
   renderDRE(); renderKPIs(); updateDashboard();
   if (typeof salvarTudo === 'function') salvarTudo();
+  if (typeof dreHistGuardar === 'function') dreHistGuardar(entry);
 }
 
 function showDRE(sub, el) {
-  ['cards','completo','tabela','consolidado','mc','pe'].forEach(s => {
+  ['cards','completo','tabela','consolidado','mc','pe','historico'].forEach(s => {
     const p = document.getElementById('painel-dre-'+s);
     if (p) p.style.display='none';
   });
@@ -2276,6 +2280,8 @@ function showDRE(sub, el) {
   document.querySelectorAll('#page-dre .itab').forEach(t=>t.classList.remove('active'));
   if(el) el.classList.add('active');
   if (sub === 'completo') renderDRECompleto();
+  if (sub === 'historico' && typeof renderDREHistorico === 'function') renderDREHistorico();
+  if (sub === 'tabela' && typeof dreHistBotaoPdfTabela === 'function') setTimeout(dreHistBotaoPdfTabela, 0);
 }
 
 function renderDRE() {
@@ -8819,6 +8825,7 @@ async function iniciarAppMultiusuario() {
     await carregarBancoHorasSupabase();
     await carregarReclamacoesElogiosSupabase();
   await carregarFechamentoSupabase();
+  try { await dreHistIniciar(); } catch (e) { console.warn('Histórico de DRE:', e); }
   fdAtualizarAlertas(true);
   try { shIniciar(); } catch(e) { console.warn(e); }
   try { renderFluxo('projetado'); } catch(e) { console.warn(e); }
@@ -10631,5 +10638,355 @@ window.pfDebug = { P, E, calc, custoBase, tresCustos, custoLinha };
   window.cbDebug = CB;
 })();
 </script>
+
+<script>
+// ═══════ HISTÓRICO DE DRE (04/12/2026) ═══════
+// Guarda cada DRE por loja e mês (id LOJA|AAAA-MM; reimportar o mesmo mês substitui).
+// Armazenamento: IndexedDB deste navegador (estado/dreHistorico) e Supabase (tabela dre_historico).
+(function () {
+  const DH = { dados: {}, nuvemOk: null, erroNuvem: '', visao: 'consolidado', loja: '', janela: 12, mes: '' };
+  window._dreHist = DH;
+
+  const MESES = ['janeiro','fevereiro','março','abril','maio','junho','julho','agosto','setembro','outubro','novembro','dezembro'];
+  const MESES3 = ['jan','fev','mar','abr','mai','jun','jul','ago','set','out','nov','dez'];
+  const ROT = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
+  const HOLDING = 'GRUPO ELOHIM';
+  const CAMPOS = ['receita','custo','lucroBruto','custoFixo','despFixa','despVar','despTotal','resultado','vendas','descontos','impostos','recLiq','totalPessoal','aluguel','royalties','taxasCartao','delivery','salarios','energia'];
+
+  const norm = s => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  const toast = (m, t) => { try { mostrarToast(m, t); } catch (e) { console.log(m); } };
+  const rotMes = ym => ROT[+ym.slice(5, 7) - 1] + '/' + ym.slice(0, 4);
+  const mesAnoAnt = ym => (+ym.slice(0, 4) - 1) + '-' + ym.slice(5, 7);
+  const mesAnt = ym => { let y = +ym.slice(0, 4), m = +ym.slice(5, 7) - 1; if (m < 1) { m = 12; y--; } return y + '-' + String(m).padStart(2, '0'); };
+  const num = v => (typeof v === 'number' && isFinite(v)) ? v : 0;
+  const pct = (a, b) => (b && isFinite(b) && b !== 0) ? (a - b) / Math.abs(b) * 100 : null;
+
+  // Lê o mês de textos como "Novembro/2026", "Nov/26", "novembro de 2026", "11/2026", "2026-11".
+  function parsePeriodo(p) {
+    const t = norm(p); if (!t) return null;
+    let m = -1;
+    for (let i = 0; i < 12; i++) { if (t.indexOf(norm(MESES[i])) >= 0) { m = i; break; } }
+    if (m < 0) { const mm = t.match(/\b(jan|fev|mar|abr|mai|jun|jul|ago|set|out|nov|dez)[a-z]*\b/); if (mm) m = MESES3.indexOf(mm[1]); }
+    if (m < 0) {
+      const n = t.match(/\b(0?[1-9]|1[0-2])[\/\-.](20\d\d)\b/); if (n) return n[2] + '-' + String(n[1]).padStart(2, '0');
+      const n2 = t.match(/\b(20\d\d)[\/\-.](0?[1-9]|1[0-2])\b/); if (n2) return n2[1] + '-' + String(n2[2]).padStart(2, '0');
+      return null;
+    }
+    let ano = null;
+    const y = t.match(/\b(20\d\d)\b/);
+    if (y) ano = +y[1];
+    else { const y2 = t.match(/[\/\-\s](\d\d)\b/); if (y2) ano = 2000 + (+y2[1]); }
+    if (!ano) { const h = new Date(); ano = h.getFullYear(); if (m > h.getMonth()) ano--; }
+    return ano + '-' + String(m + 1).padStart(2, '0');
+  }
+  DH.parsePeriodo = parsePeriodo;
+
+  function paraRegistro(l) {
+    const mes = parsePeriodo(l.periodo); if (!mes) return null;
+    const loja = String(l.nome || '').trim().toUpperCase(); if (!loja) return null;
+    const dados = {};
+    CAMPOS.forEach(k => { if (typeof l[k] === 'number' && isFinite(l[k])) dados[k] = l[k]; });
+    return {
+      id: loja + '|' + mes, loja, mes, periodo: l.periodo || '', dados,
+      atualizado_por: (typeof _usuarioAtual !== 'undefined' && _usuarioAtual && _usuarioAtual.email) || '',
+      atualizado_em: new Date().toISOString()
+    };
+  }
+
+  function persistirLocal() { try { dbSet('estado', 'dreHistorico', DH.dados); } catch (e) { console.warn('dreHist local', e); } }
+
+  async function enviarNuvem(regs) {
+    if (!regs.length) return;
+    if (typeof sbOk !== 'function' || !sbOk()) return;
+    try {
+      const linhas = regs.map(r => ({ id: r.id, loja: r.loja, mes: r.mes, periodo: r.periodo, dados: r.dados, atualizado_por: r.atualizado_por, atualizado_em: r.atualizado_em }));
+      const { error } = await sb.from('dre_historico').upsert(linhas, { onConflict: 'id' });
+      if (error) throw error;
+      DH.nuvemOk = true; DH.erroNuvem = '';
+    } catch (e) {
+      DH.nuvemOk = false; DH.erroNuvem = String((e && e.message) || e);
+      console.warn('dreHist nuvem', e);
+    }
+    if (document.getElementById('dreh-aviso')) renderAviso();
+  }
+
+  async function carregarNuvem() {
+    if (typeof sbOk !== 'function' || !sbOk()) return;
+    try {
+      let todos = [], de = 0;
+      for (;;) {
+        const { data, error } = await sb.from('dre_historico').select('*').range(de, de + 999);
+        if (error) throw error;
+        todos = todos.concat(data || []);
+        if (!data || data.length < 1000) break;
+        de += 1000;
+      }
+      const subir = [];
+      const naNuvem = {};
+      todos.forEach(r => { naNuvem[r.id] = r; });
+      todos.forEach(r => {
+        const loc = DH.dados[r.id];
+        if (!loc || String(r.atualizado_em) > String(loc.atualizado_em)) {
+          DH.dados[r.id] = { id: r.id, loja: r.loja, mes: r.mes, periodo: r.periodo || '', dados: r.dados || {}, atualizado_por: r.atualizado_por || '', atualizado_em: r.atualizado_em };
+        }
+      });
+      Object.keys(DH.dados).forEach(id => {
+        const n = naNuvem[id], loc = DH.dados[id];
+        if (!n || String(loc.atualizado_em) > String(n.atualizado_em)) subir.push(loc);
+      });
+      DH.nuvemOk = true; DH.erroNuvem = '';
+      persistirLocal();
+      if (subir.length) await enviarNuvem(subir);
+    } catch (e) {
+      DH.nuvemOk = false; DH.erroNuvem = String((e && e.message) || e);
+      console.warn('dreHist carregar', e);
+    }
+  }
+
+  function guardar(l, silencioso) {
+    const r = paraRegistro(l);
+    if (!r) {
+      if (!silencioso) toast('Histórico de DRE: não consegui identificar o mês de ' + (l.nome || 'loja') + ' (período "' + (l.periodo || 'vazio') + '"). Use o formato Mai/2026.', 'erro');
+      return false;
+    }
+    if (silencioso && DH.dados[r.id]) return false; // na abertura nunca sobrescreve um mês já guardado
+    DH.dados[r.id] = r;
+    persistirLocal();
+    enviarNuvem([r]);
+    return true;
+  }
+
+  // Chamado depois de cada importação ou lançamento manual.
+  window.dreHistGuardar = function (entrada) {
+    try { if (guardar(entrada, false)) { toast('Histórico de DRE: ' + entrada.nome + ' · ' + rotMes(parsePeriodo(entrada.periodo))); if (document.getElementById('painel-dre-historico')?.style.display !== 'none') render(); } } catch (e) { console.warn(e); }
+  };
+
+  window.dreHistIniciar = async function () {
+    try {
+      const salvo = await dbGet('estado', 'dreHistorico');
+      if (salvo && typeof salvo === 'object') DH.dados = salvo;
+      (S.dre || []).forEach(l => guardar(l, true));
+      persistirLocal();
+      await carregarNuvem();
+    } catch (e) { console.warn('dreHistIniciar', e); }
+  };
+
+  window.dreHistGuardarAtual = function () {
+    let n = 0;
+    (S.dre || []).forEach(l => { if (guardar(l, false)) n++; });
+    toast(n ? ('Histórico de DRE: ' + n + ' DRE(s) guardado(s).') : 'Nada novo para guardar: não há DRE carregado.', n ? 'ok' : 'erro');
+    render();
+  };
+
+  window.dreHistExcluir = function (loja, mes) {
+    if (!confirm('Excluir ' + loja + ' de ' + rotMes(mes) + ' do histórico?\nIsso não apaga o DRE carregado na tela, só o registro do histórico.')) return;
+    delete DH.dados[loja + '|' + mes];
+    persistirLocal();
+    try { if (typeof sbOk === 'function' && sbOk()) sb.from('dre_historico').delete().eq('id', loja + '|' + mes).then(r => { if (r.error) console.warn(r.error); }); } catch (e) { console.warn(e); }
+    render();
+  };
+
+  // ── Cálculo das visões ──
+  const registros = () => Object.values(DH.dados);
+  const mesesTodos = () => [...new Set(registros().map(r => r.mes))].sort();
+  const lojasTodas = () => [...new Set(registros().map(r => r.loja))].sort((a, b) => (a === HOLDING) - (b === HOLDING) || a.localeCompare(b));
+
+  function somaMes(ym, filtro) {
+    const rs = registros().filter(r => r.mes === ym && (!filtro || filtro(r)));
+    const o = { n: 0 };
+    ['receita','custo','lucroBruto','custoFixo','despFixa','despVar','resultado'].forEach(k => { o[k] = rs.reduce((a, r) => a + num(r.dados[k]), 0); });
+    o.n = rs.filter(r => r.loja !== HOLDING).length;
+    o.tem = rs.length > 0;
+    return o;
+  }
+
+  const COLS = ['Receita','(-) Custo (CMV)','Lucro bruto','(-) Custo fixo','(-) Desp. fixas','(-) Desp. variáveis','Resultado','Margem','Δ receita vs mês ant.','Δ receita vs mesmo mês ano ant.','Δ resultado vs ano ant.'];
+  const TIPOS = ['m','m','m','m','m','m','m','p','p','p','p'];
+
+  function linhaDe(ym, atual, ant, antAno) {
+    const mg = atual.receita ? atual.resultado / atual.receita * 100 : null;
+    return [
+      atual.receita, atual.custo, atual.lucroBruto, atual.custoFixo, atual.despFixa, atual.despVar, atual.resultado, mg,
+      ant && ant.tem ? pct(atual.receita, ant.receita) : null,
+      antAno && antAno.tem ? pct(atual.receita, antAno.receita) : null,
+      antAno && antAno.tem ? pct(atual.resultado, antAno.resultado) : null
+    ];
+  }
+
+  function janelaMeses(todos) {
+    if (DH.janela === 0) return todos;
+    return todos.slice(-DH.janela);
+  }
+
+  function dataset() {
+    const todos = mesesTodos();
+    if (DH.visao === 'consolidado') {
+      const ms = janelaMeses(todos);
+      const linhas = ms.map(ym => {
+        const a = somaMes(ym), p = somaMes(mesAnt(ym)), y = somaMes(mesAnoAnt(ym));
+        return { rotulo: rotMes(ym), extra: a.n + ' de ' + LOJAS_FISICAS.length, vals: linhaDe(ym, a, p, y), chave: ym };
+      });
+      return { titulo: 'Consolidado do grupo (lojas + holding)', primeira: 'Mês', extra: 'Nº de lojas com DRE no mês', linhas, acumulado: ms.length ? acumula(ms, null) : null, aviso: 'Compare meses só quando o nº de lojas for o mesmo (10 = completo).' };
+    }
+    if (DH.visao === 'loja') {
+      const loja = DH.loja || lojasTodas()[0] || '';
+      const ms = janelaMeses(todos.filter(ym => DH.dados[loja + '|' + ym]));
+      const f = r => r.loja === loja;
+      const linhas = ms.map(ym => {
+        const a = somaMes(ym, f), p = somaMes(mesAnt(ym), f), y = somaMes(mesAnoAnt(ym), f);
+        return { rotulo: rotMes(ym), vals: linhaDe(ym, a, p, y), chave: ym, loja };
+      });
+      return { titulo: loja + ' por mês', primeira: 'Mês', linhas, acumulado: ms.length ? acumula(ms, f) : null };
+    }
+    const ym = DH.mes || todos[todos.length - 1] || '';
+    const lojas = lojasTodas().filter(l => DH.dados[l + '|' + ym]);
+    const linhas = lojas.map(l => {
+      const f = r => r.loja === l;
+      const a = somaMes(ym, f), p = somaMes(mesAnt(ym), f), y = somaMes(mesAnoAnt(ym), f);
+      return { rotulo: l, vals: linhaDe(ym, a, p, y), chave: ym, loja: l };
+    });
+    const tot = somaMes(ym), tp = somaMes(mesAnt(ym)), ty = somaMes(mesAnoAnt(ym));
+    return { titulo: 'Todas as lojas em ' + (ym ? rotMes(ym) : '—'), primeira: 'Loja', linhas, acumulado: ym ? { rotulo: 'Total', vals: linhaDe(ym, tot, tp, ty) } : null };
+  }
+
+  function acumula(ms, f) {
+    const t = { receita: 0, custo: 0, lucroBruto: 0, custoFixo: 0, despFixa: 0, despVar: 0, resultado: 0 };
+    ms.forEach(ym => { const a = somaMes(ym, f); Object.keys(t).forEach(k => { t[k] += a[k]; }); });
+    t.tem = true;
+    return { rotulo: 'Acumulado', vals: linhaDe(null, t, null, null) };
+  }
+
+  const fM = v => v == null ? '—' : (v < 0 ? '(' + fmtR(Math.abs(v)) + ')' : fmtR(v));
+  const fP = v => v == null ? '—' : (v >= 0 ? '+' : '') + v.toFixed(1).replace('.', ',') + '%';
+  const fMg = v => v == null ? '—' : v.toFixed(1).replace('.', ',') + '%';
+  const celula = (v, i) => i === 7 ? fMg(v) : TIPOS[i] === 'p' ? fP(v) : fM(v);
+  const corCel = (v, i) => (TIPOS[i] === 'p' || i === 6) && v != null ? (v >= 0 ? 'var(--green)' : 'var(--red)') : 'inherit';
+
+  function tabelaHTML(d, comAcoes, paraImpressao) {
+    const th = 'padding:6px 8px;text-align:right;font-size:10px;white-space:nowrap;background:var(--navy,#1F2A44);color:#fff';
+    const td = 'padding:5px 8px;text-align:right;font-size:11px;white-space:nowrap;border-bottom:1px solid #E5E7EB';
+    let h = '<div style="overflow-x:auto"><table style="border-collapse:collapse;width:100%"><thead><tr>';
+    h += '<th style="' + th + ';text-align:left">' + esc(d.primeira) + '</th>';
+    if (d.extra) h += '<th style="' + th + '">' + esc(d.extra) + '</th>';
+    COLS.forEach(c => { h += '<th style="' + th + '">' + esc(c) + '</th>'; });
+    if (comAcoes && DH.visao === 'loja') h += '<th style="' + th + '"></th>';
+    h += '</tr></thead><tbody>';
+    if (!d.linhas.length) h += '<tr><td colspan="' + (COLS.length + 3) + '" style="padding:14px;text-align:center;color:#6B7280">Nenhum DRE guardado para esta visão ainda.</td></tr>';
+    d.linhas.forEach(l => {
+      h += '<tr><td style="' + td + ';text-align:left;font-weight:600">' + esc(l.rotulo) + '</td>';
+      if (d.extra) { const completo = l.extra && l.extra.indexOf(LOJAS_FISICAS.length + ' de') === 0; h += '<td style="' + td + ';' + (completo ? '' : 'color:var(--red)') + '">' + esc(l.extra) + '</td>'; }
+      l.vals.forEach((v, i) => { h += '<td style="' + td + ';color:' + corCel(v, i) + (i === 6 ? ';font-weight:700' : '') + '">' + celula(v, i) + '</td>'; });
+      if (comAcoes && DH.visao === 'loja') h += '<td style="' + td + '"><button title="Excluir este mês do histórico" style="border:0;background:none;cursor:pointer;color:var(--red)" onclick="dreHistExcluir(\'' + esc(l.loja) + '\',\'' + l.chave + '\')">✕</button></td>';
+      h += '</tr>';
+    });
+    if (d.acumulado) {
+      h += '<tr style="background:var(--ivory,#F9F7F1)"><td style="' + td + ';text-align:left;font-weight:700">' + esc(d.acumulado.rotulo) + '</td>';
+      if (d.extra) h += '<td style="' + td + '"></td>';
+      d.acumulado.vals.forEach((v, i) => { const vazio = (d.acumulado.rotulo === 'Acumulado' && i >= 8); h += '<td style="' + td + ';font-weight:700;color:' + (vazio ? 'inherit' : corCel(v, i)) + '">' + (vazio ? '' : celula(v, i)) + '</td>'; });
+      if (comAcoes && DH.visao === 'loja') h += '<td style="' + td + '"></td>';
+      h += '</tr>';
+    }
+    h += '</tbody></table></div>';
+    return h;
+  }
+
+  function renderAviso() {
+    const el = document.getElementById('dreh-aviso'); if (!el) return;
+    if (DH.nuvemOk === false) {
+      el.innerHTML = '<div class="alert an" style="border-left:3px solid var(--red)"><span class="aicon">⚠️</span><div><b>O histórico está só neste navegador.</b> Não consegui falar com a tabela <code>dre_historico</code> no Supabase (' + esc(DH.erroNuvem) + '). Rode o arquivo <code>dre_historico.sql</code> no SQL Editor do Supabase para o histórico ficar salvo para todos.</div></div>';
+    } else if (DH.nuvemOk === true) {
+      el.innerHTML = '<div style="font-size:10px;color:#6B7280;margin:4px 0">Histórico salvo neste navegador e na nuvem (Supabase). Reimportar o mesmo mês de uma loja substitui o registro daquele mês.</div>';
+    } else { el.innerHTML = ''; }
+  }
+
+  function render() {
+    const el = document.getElementById('painel-dre-historico'); if (!el) return;
+    const todos = mesesTodos(), lojas = lojasTodas();
+    if (!DH.loja || lojas.indexOf(DH.loja) < 0) DH.loja = lojas.find(l => l !== HOLDING) || lojas[0] || '';
+    if (!DH.mes || todos.indexOf(DH.mes) < 0) DH.mes = todos[todos.length - 1] || '';
+    const bt = (v, t) => '<button class="itab' + (DH.visao === v ? ' active' : '') + '" onclick="dreHistVisao(\'' + v + '\')">' + t + '</button>';
+    const sel = 'padding:6px 8px;border:1.5px solid var(--gold-line);border-radius:6px;font-size:11px;background:var(--gold-bg)';
+    let h = '<div id="dreh-aviso"></div>';
+    h += '<div class="itabs" style="margin-bottom:8px">' + bt('consolidado', 'Consolidado do grupo') + bt('loja', 'Cada loja por mês') + bt('mes', 'Todas as lojas num mês') + '</div>';
+    h += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px">';
+    if (DH.visao === 'loja') h += '<select style="' + sel + '" onchange="dreHistSet(\'loja\',this.value)">' + lojas.map(l => '<option' + (l === DH.loja ? ' selected' : '') + '>' + esc(l) + '</option>').join('') + '</select>';
+    if (DH.visao === 'mes') h += '<select style="' + sel + '" onchange="dreHistSet(\'mes\',this.value)">' + todos.slice().reverse().map(m => '<option value="' + m + '"' + (m === DH.mes ? ' selected' : '') + '>' + rotMes(m) + '</option>').join('') + '</select>';
+    if (DH.visao !== 'mes') h += '<select style="' + sel + '" onchange="dreHistSet(\'janela\',+this.value)">' + [[6, 'Últimos 6 meses'], [12, 'Últimos 12 meses'], [24, 'Últimos 24 meses'], [0, 'Tudo']].map(o => '<option value="' + o[0] + '"' + (o[0] === DH.janela ? ' selected' : '') + '>' + o[1] + '</option>').join('') + '</select>';
+    h += '<span style="flex:1"></span>';
+    h += '<button class="btn btn-gold" onclick="dreHistExcel(false)">⬇ Excel</button>';
+    h += '<button class="btn btn-gold" onclick="dreHistExcel(true)">⬇ Excel completo (todas as lojas)</button>';
+    h += '<button class="btn btn-gold" onclick="dreHistPDF()">🖨 PDF</button>';
+    h += '<button class="btn" onclick="dreHistGuardarAtual()">Guardar o DRE atual no histórico</button>';
+    h += '</div>';
+    const d = dataset();
+    h += '<div style="font-weight:700;margin:6px 0">' + esc(d.titulo) + '</div>';
+    h += tabelaHTML(d, true);
+    if (d.aviso) h += '<div style="font-size:10px;color:#6B7280;margin-top:6px">' + esc(d.aviso) + '</div>';
+    h += '<div style="font-size:10px;color:#6B7280;margin-top:4px">Custos e despesas aparecem positivos e são subtraídos da receita. O histórico começa do que já estava carregado: meses anteriores só entram reimportando o DRE daquele mês.</div>';
+    el.innerHTML = h;
+    renderAviso();
+  }
+  window.renderDREHistorico = render;
+  window.dreHistVisao = v => { DH.visao = v; render(); };
+  window.dreHistSet = (k, v) => { DH[k] = v; render(); };
+
+  // ── Exportações ──
+  function matriz(d) {
+    const cab = [d.primeira].concat(d.extra ? [d.extra] : []).concat(COLS);
+    const linhas = d.linhas.map(l => [l.rotulo].concat(d.extra ? [l.extra] : []).concat(l.vals.map((v, i) => v == null ? '' : (TIPOS[i] === 'p' ? Math.round(v * 10) / 10 : Math.round(v * 100) / 100))));
+    if (d.acumulado) linhas.push([d.acumulado.rotulo].concat(d.extra ? [''] : []).concat(d.acumulado.vals.map((v, i) => (d.acumulado.rotulo === 'Acumulado' && i >= 8) || v == null ? '' : (TIPOS[i] === 'p' ? Math.round(v * 10) / 10 : Math.round(v * 100) / 100))));
+    return [[d.titulo], []].concat([cab]).concat(linhas).concat([[], ['Margem e variações em %. Custos e despesas positivos, subtraídos da receita.']]);
+  }
+
+  window.dreHistExcel = function (completo) {
+    try {
+      const wb = XLSX.utils.book_new();
+      if (!completo) {
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(matriz(dataset())), 'DRE histórico');
+        XLSX.writeFile(wb, 'DRE_historico_' + new Date().toISOString().slice(0, 10) + '.xlsx');
+        return;
+      }
+      const guarda = { v: DH.visao, l: DH.loja, j: DH.janela };
+      DH.visao = 'consolidado'; DH.janela = 0;
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(matriz(dataset())), 'Grupo');
+      DH.visao = 'loja';
+      lojasTodas().forEach(l => {
+        DH.loja = l;
+        const nome = l.replace(/[\\\/\?\*\[\]:]/g, ' ').slice(0, 31);
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(matriz(dataset())), nome);
+      });
+      DH.visao = guarda.v; DH.loja = guarda.l; DH.janela = guarda.j;
+      XLSX.writeFile(wb, 'DRE_historico_completo_' + new Date().toISOString().slice(0, 10) + '.xlsx');
+    } catch (e) { console.error(e); toast('Não consegui gerar o Excel: ' + e.message, 'erro'); }
+  };
+
+  window.dreHistPDF = function () {
+    const d = dataset();
+    const hoje = new Date().toLocaleDateString('pt-BR');
+    const html = '<html><head><meta charset="utf-8"><title>DRE histórico</title><style>@page{size:A4 landscape;margin:10mm}body{font-family:Arial,sans-serif;color:#1F2A44}h2{margin:0 0 8px;font-size:15px}table{font-size:9px}</style></head><body><h2>Grupo Elohim · ' + esc(d.titulo) + '</h2>' + tabelaHTML(d, false, true) + '<div style="margin-top:10px;font-size:8px;color:#6B7280">Custos e despesas positivos, subtraídos da receita · Gerado em ' + hoje + ' · Uso interno e confidencial</div></body></html>';
+    const win = window.open('', '_blank'); if (!win) { toast('O navegador bloqueou a janela do PDF. Permita pop-ups para este endereço.', 'erro'); return; }
+    win.document.write(html.replace('<body>', '<body onload="window.print()">'));
+    win.document.close();
+  };
+
+  // Botão PDF também na Tabela Comparativa
+  window.dreHistBotaoPdfTabela = function () {
+    const p = document.getElementById('painel-dre-tabela'); if (!p || p.querySelector('#dreh-pdf-tabela')) return;
+    const b = document.createElement('div');
+    b.id = 'dreh-pdf-tabela'; b.style.cssText = 'margin:0 0 8px;text-align:right';
+    b.innerHTML = '<button class="btn btn-gold" onclick="dreHistPDFTabela()">🖨 PDF</button>';
+    p.insertBefore(b, p.firstChild);
+  };
+  window.dreHistPDFTabela = function () {
+    const p = document.getElementById('painel-dre-tabela'); if (!p) return;
+    const clone = p.cloneNode(true); const bt = clone.querySelector('#dreh-pdf-tabela'); if (bt) bt.remove();
+    const win = window.open('', '_blank'); if (!win) { toast('O navegador bloqueou a janela do PDF. Permita pop-ups para este endereço.', 'erro'); return; }
+    win.document.write('<html><head><meta charset="utf-8"><title>DRE · Tabela comparativa</title><style>@page{size:A4 landscape;margin:10mm}body{font-family:Arial,sans-serif;color:#1F2A44;font-size:10px}table{border-collapse:collapse;width:100%}td,th{padding:4px 6px;border-bottom:1px solid #ddd}</style></head><body onload="window.print()"><h2>Grupo Elohim · DRE · Tabela comparativa</h2>' + clone.innerHTML + '</body></html>');
+    win.document.close();
+  };
+})();
+</script>
+
 </body>
 </html>
