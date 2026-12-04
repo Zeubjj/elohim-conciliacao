@@ -10655,6 +10655,7 @@ window.pfDebug = { P, E, calc, custoBase, tresCustos, custoLinha };
 
   const norm = s => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
   const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  const nuvemPronta = () => typeof sb !== 'undefined' && !!sb && typeof _sessaoValida === 'function' && _sessaoValida();
   const toast = (m, t) => { try { mostrarToast(m, t); } catch (e) { console.log(m); } };
   const rotMes = ym => ROT[+ym.slice(5, 7) - 1] + '/' + ym.slice(0, 4);
   const mesAnoAnt = ym => (+ym.slice(0, 4) - 1) + '-' + ym.slice(5, 7);
@@ -10698,7 +10699,7 @@ window.pfDebug = { P, E, calc, custoBase, tresCustos, custoLinha };
 
   async function enviarNuvem(regs) {
     if (!regs.length) return;
-    if (typeof sbOk !== 'function' || !sbOk()) return;
+    if (!nuvemPronta()) return;
     try {
       const linhas = regs.map(r => ({ id: r.id, loja: r.loja, mes: r.mes, periodo: r.periodo, dados: r.dados, atualizado_por: r.atualizado_por, atualizado_em: r.atualizado_em }));
       const { error } = await sb.from('dre_historico').upsert(linhas, { onConflict: 'id' });
@@ -10712,7 +10713,7 @@ window.pfDebug = { P, E, calc, custoBase, tresCustos, custoLinha };
   }
 
   async function carregarNuvem() {
-    if (typeof sbOk !== 'function' || !sbOk()) return;
+    if (!nuvemPronta()) return;
     try {
       let todos = [], de = 0;
       for (;;) {
@@ -10783,7 +10784,7 @@ window.pfDebug = { P, E, calc, custoBase, tresCustos, custoLinha };
     if (!confirm('Excluir ' + loja + ' de ' + rotMes(mes) + ' do histórico?\nIsso não apaga o DRE carregado na tela, só o registro do histórico.')) return;
     delete DH.dados[loja + '|' + mes];
     persistirLocal();
-    try { if (typeof sbOk === 'function' && sbOk()) sb.from('dre_historico').delete().eq('id', loja + '|' + mes).then(r => { if (r.error) console.warn(r.error); }); } catch (e) { console.warn(e); }
+    try { if (nuvemPronta()) sb.from('dre_historico').delete().eq('id', loja + '|' + mes).then(r => { if (r.error) console.warn(r.error); }); } catch (e) { console.warn(e); }
     render();
   };
 
