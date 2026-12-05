@@ -7400,7 +7400,7 @@ const FD_OPER   = ['clientes','salao','desperdicio'];
 const FD_NUM    = [...FD_VENDAS, ...FD_RECEB, ...FD_OPER];
 const FD_LABEL  = {
   alimentos:'Alimentos', bebidas:'Bebidas', vendas:'Total vendas',
-  dinheiro:'Dinheiro', credito:'C. Crédito', debito:'C. Débito', cartaoAlim:'Cartão Alim.', ifood:'iFood',
+  dinheiro:'Dinheiro', credito:'C. Crédito', debito:'C. Débito', cartaoAlim:'Cartão Alim.', ifood:'iFood/99',
   pix:'PIX', tef:'TEF Autoatend.', funcionario:'Funcion.', desconto:'Desc./Cort.',
   fech:'Total recebido', dif:'Diferença', clientes:'Clientes', ticket:'Ticket médio',
   salao:'Salão (R$)', delivery:'Delivery', desperdicio:'Desperdício', obs:'Observação',
@@ -7824,12 +7824,14 @@ function _fdClasseForma(nome) {
   if (n === 'TROCO') return 'troco';
   if (n === 'DINHEIRO') return 'dinheiro';
   if (n.startsWith('PIX')) return 'pix';
-  if (n.startsWith('IFOOD')) return 'ifood';
+  if (n.startsWith('IFOOD') || /^99( |$)/.test(n)) return 'ifood'; // 99Food entra na mesma coluna do iFood
+
   if (n.startsWith('CARTAO TEF TOTEM') || (n.includes('TOTEM') && n.includes('CARTAO'))) return 'totem';
   if (n.startsWith('CARTAO TEF') || /(CREDITO|DEBITO).*POS|POS.*(CREDITO|DEBITO)/.test(n)) return 'cartaoPdv';
   if (n.startsWith('ASSINADA')) return 'assinada';
   return 'outro';
 }
+const FD_PIX_JANELA = 4; // dias (corridos) entre a venda e o crédito do Pix no extrato: fim de semana e feriado
 function _fdDiasDepois(iso, k) { const d = new Date(iso + 'T12:00:00'); d.setDate(d.getDate() + k); return d.toISOString().slice(0, 10); }
 
 // Junta linhas dia×operador (da importação ou do histórico salvo) no painel de verificação
@@ -7894,7 +7896,7 @@ function fdMontarImportacao({ cupons, getnet, ofx, bebidasLista, caixa, cancelad
   cupons.forEach(c => { const o = _fdSemAcento(c.operador).trim(); if (o && !_vistos.has(o)) { _vistos.add(o); operadores.push(o.split(/\s+/)); } });
   const risco = { ops: {}, semPagamento: [], numeros: {}, dia: {} };
   const dias = {}; const aviso = { formasDesconhecidas: {}, diasSemGetnet: [], pdvSemGetnet: [], pdvLista: [], semData: 0 };
-  const dia = d => dias[d] || (dias[d] = { data: d, vendas: 0, itens: 0, itensBeb: 0, entrega: 0, dinheiro: 0, troco: 0, pix: 0, ifood: 0, funcionario: 0, desconto: 0, T: [], O: [], cupons: 0 });
+  const dia = d => dias[d] || (dias[d] = { data: d, vendas: 0, itens: 0, itensBeb: 0, entrega: 0, dinheiro: 0, troco: 0, pix: 0, pixV: [], ifood: 0, funcionario: 0, desconto: 0, T: [], O: [], cupons: 0 });
   cupons.forEach(c => {
     if (!c.data) { aviso.semData++; return; }
     if (c.total == null) { // cupom cancelado (o SWfast o tira das vendas e da gaveta): só vira alerta
@@ -7913,9 +7915,9 @@ function fdMontarImportacao({ cupons, getnet, ofx, bebidasLista, caixa, cancelad
       if (cl === 'troco') { D.troco += p.valor; liquido -= p.valor; return; }
       liquido += p.valor;
       if (cl === 'dinheiro') D.dinheiro += p.valor;
-      else if (cl === 'pix') D.pix += p.valor;
+      else if (cl === 'pix') { D.pix += p.valor; D.pixV.push(_fdCents(p.valor)); }
       else if (cl === 'ifood') D.ifood += p.valor;
-      else if (cl === 'cartaoPdv') D.T.push({ c: _fdCents(p.valor), hora: c.hora, n: c.n, operador: c.operador, forma: p.forma, valor: p.valor });
+      else if (cl === 'cartaoPdv') D.T.push({ c: _fdCents(p.valor), hora: c.hora, n: c.n, operador: c.operador, forma: p.forma, valor: p.valor, pixCand: _fdSemAcento(p.forma).trim() === 'CARTAO TEF' });
       else if (cl === 'totem') D.O.push(_fdCents(p.valor));
       else if (cl === 'assinada') {
         const nome = _fdSemAcento((p.forma.match(/\((.*)\)/) || [])[1] || '').split(/\s+/);
@@ -7957,18 +7959,30 @@ function fdMontarImportacao({ cupons, getnet, ofx, bebidasLista, caixa, cancelad
   const bancoPix = {};
   (ofx ? ofx.pix : []).forEach(p => { (bancoPix[p.data] = bancoPix[p.data] || []).push(p.cents); });
   const bancoOk = !!(ofx && ofx.pix.length);
-  const bancoMin = bancoOk ? ofx.pix.reduce((m, p) => (m && m < p.data ? m : p.data), null) : null;
+  const bancoMin = bancoOk ? (ofx.min || ofx.pix.reduce((m, p) => (m && m < p.data ? m : p.data), null)) : null;
+  const bancoMax = bancoOk ? (ofx.max || ofx.pix.reduce((m, p) => (m && m > p.data ? m : p.data), null)) : null;
 
   const out = Object.values(dias).sort((a, b) => a.data < b.data ? -1 : 1).map(D => {
     const L = {}; const avisos = [];
     const vendas = _fdR2(D.vendas);
     const razaoBeb = D.itens > 0 ? D.itensBeb / D.itens : 0;
     L.bebidas = _fdR2(vendas * razaoBeb); L.alimentos = _fdR2(vendas - L.bebidas);
-    L.dinheiro = _fdR2(D.dinheiro - D.troco); L.pix = _fdR2(D.pix); L.ifood = _fdR2(D.ifood);
+    L.dinheiro = _fdR2(D.dinheiro - D.troco); L.pix = _fdR2(D.pix + 0); L.ifood = _fdR2(D.ifood);
     L.funcionario = _fdR2(D.funcionario); L.desconto = _fdR2(D.desconto);
     L.salao = _fdR2(vendas - D.entrega);
     const cobre = cobMin && D.data >= cobMin && D.data <= cobMax;
-    let tefConfirmado = null, pdvSem = 0;
+    let tefConfirmado = null, pdvSem = 0, pixTefConf = 0;
+    // Pix via TEF: no cupom aparece como "CARTAO TEF" (sem bandeira) e cai direto na conta do banco, não na Getnet.
+    // Cada um é casado, pelo valor, com um PIX recebido no extrato: no dia da venda ou até FD_PIX_JANELA dias depois
+    // (o Pix de sábado/domingo/feriado aparece no extrato do dia útil seguinte, junto com o do dia).
+    if (bancoOk && D.data >= bancoMin && D.data <= bancoMax && D.T.some(t => t.pixCand)) {
+      const reserva = c => { for (let k = 0; k <= FD_PIX_JANELA; k++) { const arr = bancoPix[_fdDiasDepois(D.data, k)]; const ix = arr ? arr.indexOf(c) : -1; if (ix >= 0) { arr.splice(ix, 1); return true; } } return false; };
+      D.pixV.forEach(reserva); // os Pix de QR Code do cupom também estão no extrato: reserva o crédito deles antes
+      const ficam = [];
+      D.T.forEach(t => { if (t.pixCand && reserva(t.c)) pixTefConf += t.c; else ficam.push(t); });
+      D.T = ficam; // o que casou com o banco é Pix; só o resto segue para a conferência com a Getnet
+    }
+    L.pix = _fdR2(D.pix + pixTefConf / 100);
     if (cobre) {
       const g = G[D.data] || { cents: [], credito: 0, debito: 0, voucher: 0 };
       L.credito = _fdR2(g.credito); L.debito = _fdR2(g.debito); L.cartaoAlim = _fdR2(g.voucher);
@@ -7987,7 +8001,7 @@ function fdMontarImportacao({ cupons, getnet, ofx, bebidasLista, caixa, cancelad
         tefConfirmado = _fdR2(conf / 100);
       }
     } else { aviso.diasSemGetnet.push(D.data); }
-    return { data: D.data, cupons: D.cupons, vendas, campos: L, tefConfirmado, pdvSemGetnet: _fdR2(pdvSem), temGetnet: !!cobre };
+    return { data: D.data, cupons: D.cupons, vendas, campos: L, tefConfirmado, pixTefConfirmado: _fdR2(pixTefConf / 100), pdvSemGetnet: _fdR2(pdvSem), temGetnet: !!cobre };
   });
   // Verificações de segurança: uma linha por dia e operador (+ uma de eventos por dia), que é o que se grava por mês
   const lacDia = {}; Object.keys(risco.numeros).forEach(d => {
@@ -8107,6 +8121,10 @@ async function fdCarregarArquivos(tipo, input) {
       }
       st.querySelector(`[data-f="${CSS.escape(f.name)}"]`).textContent = msg;
     }
+    if (tipo === 'cup' && !_fdImp.ofx) {
+      await _fdBuscarBancoAPI();
+      if (_fdImp.bancoApiMsg) st.insertAdjacentHTML('beforeend', `<div class="fdimp-l">${_fdImp.bancoApi ? '✅' : 'ℹ️'} Banco: ${_fdImp.bancoApiMsg}</div>`);
+    }
     fdRecalcularImportacao();
     fdRenderApps();
   } catch (e) {
@@ -8116,13 +8134,39 @@ async function fdCarregarArquivos(tipo, input) {
   input.value = '';
 }
 
+// Extrato do Santander já gravado pelo robô (API ou arquivo): Pix recebidos da loja no período dos cupons
+async function _fdBuscarBancoAPI() {
+  _fdImp.bancoApi = null; _fdImp.bancoApiMsg = '';
+  const dts = _fdImp.cupons.map(c => c.data).filter(Boolean).sort();
+  if (!dts.length) return;
+  try {
+    if (typeof sb === 'undefined' || !sb || typeof _sessaoValida !== 'function' || !_sessaoValida()) { _fdImp.bancoApiMsg = 'sem sessão na nuvem'; return; }
+    const hojeISO = new Date().toISOString().slice(0, 10);
+    const de = dts[0], ate0 = _fdDiasDepois(dts[dts.length - 1], FD_PIX_JANELA + 2), ate = ate0 < hojeISO ? ate0 : hojeISO;
+    const loja = _fdSemAcento(_fdLoja); const pix = []; let lidos = 0;
+    for (let p = 0; p < 40; p++) {
+      const r = await sb.from('robo_lancamentos_banco').select('data,historico,valor,empresa').eq('banco', 'SANTANDER').gt('valor', 0).gte('data', de).lte('data', ate).order('id').range(p * 1000, p * 1000 + 999);
+      if (r.error) throw new Error(r.error.message || r.error.code);
+      (r.data || []).forEach(x => {
+        if (!_fdSemAcento(x.empresa).includes(loja)) return;
+        lidos++;
+        if (_fdSemAcento(x.historico).replace(/\s+/g, ' ').startsWith('PIX RECEBIDO')) pix.push({ data: String(x.data).slice(0, 10), cents: _fdCents(x.valor) });
+      });
+      if ((r.data || []).length < 1000) break;
+    }
+    if (!lidos) { _fdImp.bancoApiMsg = 'nenhum lançamento do Santander de ' + _fdLoja + ' no período (o robô ainda não gravou esses dias)'; return; }
+    _fdImp.bancoApi = { pix, min: de, max: ate, conta: 'nuvem' };
+    _fdImp.bancoApiMsg = pix.length + ' PIX recebidos lidos do extrato do Santander na nuvem (' + de.split('-').reverse().join('/') + ' a ' + ate.split('-').reverse().join('/') + ')';
+  } catch (e) { console.warn('Extrato do banco na nuvem:', e); _fdImp.bancoApiMsg = 'não consegui ler o extrato na nuvem (' + (e.message || e) + ')'; }
+}
+
 function fdRecalcularImportacao() {
   const lista = document.getElementById('fdimp-bebidas').value;
   if (!_fdImp.cupons.length) { document.getElementById('fdimp-prev').innerHTML = ''; return; }
-  const res = fdMontarImportacao({ cupons: _fdImp.cupons, getnet: _fdImp.getnet, ofx: _fdImp.ofx, bebidasLista: lista, caixa: _fdImp.caixa, cancelados: _fdImp.cancelados });
+  const res = fdMontarImportacao({ cupons: _fdImp.cupons, getnet: _fdImp.getnet, ofx: _fdImp.ofx || _fdImp.bancoApi, bebidasLista: lista, caixa: _fdImp.caixa, cancelados: _fdImp.cancelados });
   _fdImp.resultado = res;
   const tol = S.fdConfig?.tolerancia ?? 5;
-  let h = `<div class="tbl-wrap" style="max-height:300px;overflow:auto"><table class="fd-tbl" style="font-size:11px"><thead><tr><th>Dia</th><th>Vendas</th><th>Alim.</th><th>Beb.</th><th>Dinh.</th><th>Créd.</th><th>Déb.</th><th>C.Alim</th><th>iFood</th><th>PIX</th><th>TEF direto</th><th>Conf. banco</th><th>Diferença</th></tr></thead><tbody>`;
+  let h = `<div class="tbl-wrap" style="max-height:300px;overflow:auto"><table class="fd-tbl" style="font-size:11px"><thead><tr><th>Dia</th><th>Vendas</th><th>Alim.</th><th>Beb.</th><th>Dinh.</th><th>Créd.</th><th>Déb.</th><th>C.Alim</th><th>iFood/99</th><th>PIX</th><th>TEF direto</th><th>Conf. banco</th><th>Diferença</th></tr></thead><tbody>`;
   res.dias.forEach(d => {
     const c = d.campos; const rec = ['dinheiro', 'credito', 'debito', 'cartaoAlim', 'ifood', 'pix', 'tef', 'funcionario', 'desconto'].reduce((s, k) => s + (c[k] || 0), 0);
     const dif = d.temGetnet ? _fdR2(rec - d.vendas) + 0 : null;
@@ -8147,6 +8191,10 @@ function fdRecalcularImportacao() {
   const fd = Object.entries(res.aviso.formasDesconhecidas);
   if (fd.length) notas.push('Formas de pagamento que não reconheci (não importadas): ' + fd.map(([k, v]) => `${k} (${fmtOrc(_fdR2(v))})`).join('; '));
   if (res.aviso.semData) notas.push(`${res.aviso.semData} cupom(ns) sem data foram ignorados.`);
+  const _bk = _fdImp.ofx || _fdImp.bancoApi;
+  const _pt = res.dias.reduce((s, d) => s + (d.pixTefConfirmado || 0), 0);
+  if (_pt > 0) notas.push(`Pix via TEF (lançado no cupom como "CARTAO TEF") confirmado no extrato do Santander: ${fmtOrc(_fdR2(_pt))}. Entra na coluna PIX, no dia da venda, mesmo quando o banco só creditou no dia útil seguinte.`);
+  else if (!_bk) notas.push('Sem extrato do banco: o Pix via TEF (lançado no cupom como "CARTAO TEF") não foi separado dos cartões. Carregue o OFX do Santander (caixa 3) ou aguarde o robô gravar o extrato.');
   if (_fdImp.ofx) notas.push('"Conf. banco" mostra quanto do TEF direto foi encontrado como PIX recebido no extrato (mesmo valor, no mesmo dia ou até 2 dias depois). É só conferência, não é gravado.');
   notas.push('Alimentos e bebidas são separados pelo nome do produto (lista abaixo) e ajustados para fechar com o total dos cupons. Clientes, desperdício, funcionário e desconto continuam por sua conta quando não vierem nos cupons.');
   h += `<ul style="font-size:11px;margin:8px 0 0 16px;color:var(--text-2)">${notas.map(n => `<li>${n}</li>`).join('')}</ul>`;
