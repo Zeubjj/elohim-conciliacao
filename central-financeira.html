@@ -1070,6 +1070,7 @@ th{background:var(--hdr);color:var(--on-hdr)!important;font-size:9.5px}
     </div>
     <div id="fd-status" style="font-size:12px;font-weight:600;color:#15803d;align-self:center" aria-live="polite">Gravação automática ativa</div>
     <button class="btn btn-gold" id="fd-btn-imp" onclick="fdAbrirImportacao()" style="margin-left:auto">⬆ Importar SWfast / Getnet</button>
+    <button class="btn btn-gold" onclick="fdAbrirExplic()">🔎 Explicar diferenças</button>
     <button class="btn btn-ghost" onclick="fdAbrirHistorico()">📋 Histórico de verificações</button>
     <button class="btn btn-ghost" onclick="fdExportarExcel()">⬇ Exportar Excel</button>
   </div>
@@ -1079,6 +1080,20 @@ th{background:var(--hdr);color:var(--on-hdr)!important;font-size:9.5px}
   <div id="fd-alertas"></div>
   <div class="tbl-wrap"><div class="fd-scroll" id="fd-grid"></div></div>
   <div id="fd-ranking"></div>
+</div>
+
+<div class="modal-bg" id="modal-fdex">
+  <div class="modal" style="max-width:1040px;width:96%;max-height:92vh;overflow:auto">
+    <button class="modal-close" onclick="fdFecharExplic()">×</button>
+    <h3>Explicação das diferenças — <span id="fdex-loja"></span></h3>
+    <div style="display:flex;gap:10px;align-items:end;flex-wrap:wrap;margin-bottom:8px">
+      <div><label class="form-label" for="fdex-mes">Mês</label><input type="month" id="fdex-mes" onchange="fdRenderExplic(true)" style="padding:6px 9px;border:1px solid var(--border);border-radius:6px;font-size:12px"></div>
+      <div><label class="form-label" for="fdex-filtro">Mostrar</label><select id="fdex-filtro" onchange="fdRenderExplic(false)" style="padding:6px 9px;border:1px solid var(--border);border-radius:6px;font-size:12px"><option value="fora">Só dias fora da tolerância</option><option value="todos">Todos os dias</option></select></div>
+      <button class="btn btn-ghost" onclick="fdExportarExplic()">⬇ Baixar lista (Excel)</button>
+    </div>
+    <div style="font-size:11px;color:var(--text-2);margin-bottom:8px">Lista os cupons que não têm pagamento encontrado (cartão sem aprovação na Getnet, Pix via TEF sem crédito no banco e cupom sem pagamento). Vale a tolerância informada na tela do Fechamento. São sinais para conferir, não prova de irregularidade. As observações ficam salvas na nuvem para todo o escritório.</div>
+    <div id="fdex-corpo"></div>
+  </div>
 </div>
 
 <div class="modal-bg" id="modal-fdhist">
@@ -8297,7 +8312,7 @@ async function fdAtualizarAlertas(forcar) {
       todas = todas.concat(data || []);
       if (!data || data.length < 1000) break;
     }
-    _fdAlertas.linhas = todas.map(b => ({ loja: b.loja, ..._fdVerDoBanco(b) }));
+    _fdAlertas.linhas = todas.filter(b => !String(b.operador).startsWith('#')).map(b => ({ loja: b.loja, ..._fdVerDoBanco(b) }));
     _fdAlertas.erro = false;
     _fdAlertas.atualizadoEm = Date.now();
   } catch (e) {
@@ -8377,7 +8392,7 @@ async function fdCarregarVerificacao(loja, mes) { // mes = 'YYYY-MM'
     todas = todas.concat(data || []);
     if (!data || data.length < 1000) break;
   }
-  return todas.map(_fdVerDoBanco);
+  return todas.filter(b => !String(b.operador).startsWith('#')).map(_fdVerDoBanco);
 }
 function fdAbrirHistorico() {
   if (_fdLoja === 'GRUPO') { mostrarToast('Escolha uma loja para ver o histórico', 'erro'); return; }
@@ -8403,6 +8418,120 @@ async function fdRenderHistorico() {
   }
 }
 function fdFecharHistorico() { document.getElementById('modal-fdhist').classList.remove('open'); }
+
+// ── Explicação das diferenças por dia (lista de cupons sem pagamento, salva na nuvem) ──
+let _fdEx = { loja: '', mes: '', ver: {}, expl: {}, aberto: null, erro: false };
+const _fdExBR = d => d.slice(8) + '/' + d.slice(5, 7);
+const _fdExEsc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+function fdAbrirExplic() {
+  if (_fdLoja === 'GRUPO') { mostrarToast('Escolha uma loja para explicar as diferenças', 'erro'); return; }
+  document.getElementById('fdex-loja').textContent = _fdLoja;
+  document.getElementById('fdex-mes').value = _fdMes;
+  _fdEx.aberto = null;
+  document.getElementById('modal-fdex').classList.add('open');
+  fdRenderExplic(true);
+}
+function fdFecharExplic() { document.getElementById('modal-fdex').classList.remove('open'); }
+// Itens do dia que "explicam" a diferença: cada um é um cupom sem pagamento encontrado
+function _fdExItens(ev) {
+  const it = [];
+  ((ev && ev.semGetnet) || []).forEach(x => {
+    const pix = _fdSemAcento(x.forma || '').trim() === 'CARTAO TEF';
+    it.push({ tipo: pix ? 'Pix via TEF sem crédito no banco' : 'Cartão sem aprovação na Getnet', soma: true, hora: x.hora, cupom: x.cupom, operador: x.operador, forma: x.forma, valor: _fdR2(x.valor) });
+  });
+  ((ev && ev.semPagamento) || []).forEach(x => {
+    const canc = /cancelado/i.test(x.motivo || '');
+    it.push({ tipo: canc ? 'Cancelado (fora das vendas)' : 'Cupom sem pagamento', soma: !canc, hora: x.hora, cupom: x.cupom, operador: x.operador, forma: x.motivo || '', valor: _fdR2(x.itens) });
+  });
+  it.forEach(x => { x.k = x.tipo.slice(0, 3) + '-' + x.cupom + '-' + x.hora; });
+  return it.sort((a, b) => String(a.hora).localeCompare(String(b.hora)));
+}
+function _fdExDias() {
+  const [ano, mes] = _fdEx.mes.split('-').map(Number); const nD = new Date(ano, mes, 0).getDate();
+  const tol = S.fdConfig?.tolerancia ?? 5; const L = [];
+  for (let d = 1; d <= nD; d++) {
+    const data = `${_fdEx.mes}-${_fdPad(d)}`; const r = S.fechamentoDiario[_fdKey(_fdEx.loja, data)];
+    if (!r) continue; const c = _fdCalc(r); if (!c.preenchido) continue;
+    const v = _fdEx.ver[data]; const itens = v ? _fdExItens(v.eventos) : []; const ex = _fdEx.expl[data] || null;
+    const soma = _fdR2(itens.filter(x => x.soma).reduce((s, x) => s + x.valor, 0));
+    const fora = Math.abs(c.dif) > tol;
+    const sobra = c.dif < 0 ? _fdR2(c.dif + soma) : c.dif; // diferença negativa: o que a lista não cobre
+    L.push({ data, dif: c.dif, vendas: c.vendas, fech: c.fech, fora, tem: !!v, itens, soma, sobra, ex });
+  }
+  return L;
+}
+async function fdRenderExplic(recarregar) {
+  const mes = document.getElementById('fdex-mes').value; const el = document.getElementById('fdex-corpo'); if (!mes) return;
+  const loja = _fdLoja; const tol = S.fdConfig?.tolerancia ?? 5;
+  if (recarregar || _fdEx.loja !== loja || _fdEx.mes !== mes) {
+    el.innerHTML = '<div style="font-size:12px">⏳ Carregando…</div>';
+    try {
+      const [a, m] = mes.split('-').map(Number); const fim = `${mes}-${_fdPad(new Date(a, m, 0).getDate())}`;
+      let todas = [];
+      for (let ini = 0; ; ini += 1000) {
+        const { data, error } = await sb.from('verificacao_dia').select('*').eq('loja', loja).in('operador', ['*', '#expl']).gte('data', `${mes}-01`).lte('data', fim).order('id', { ascending: true }).range(ini, ini + 999);
+        if (error) throw error; todas = todas.concat(data || []); if (!data || data.length < 1000) break;
+      }
+      const ver = {}, expl = {};
+      todas.forEach(b => { const d = String(b.data).slice(0, 10); if (b.operador === '*') ver[d] = _fdVerDoBanco(b); else expl[d] = b.eventos || {}; });
+      _fdEx = { loja, mes, ver, expl, aberto: _fdEx.aberto, erro: false };
+    } catch (e) { console.warn('Explicação das diferenças:', e); el.innerHTML = '<div class="alert ar"><span class="aicon">⚠️</span><div>Não consegui carregar. Confira a internet e tente de novo.</div></div>'; return; }
+  }
+  const filtro = document.getElementById('fdex-filtro').value;
+  const dias = _fdExDias(); const lista = filtro === 'fora' ? dias.filter(x => x.fora) : dias;
+  if (!dias.length) { el.innerHTML = '<div class="alert an"><span class="aicon">📋</span><div>Este mês ainda não tem dias lançados no Fechamento.</div></div>'; return; }
+  const tDif = _fdR2(dias.filter(x => x.fora).reduce((s, x) => s + x.dif, 0)), tSoma = _fdR2(dias.filter(x => x.fora && x.dif < 0).reduce((s, x) => s + Math.min(x.soma, -x.dif), 0));
+  let h = `<div style="font-size:12px;margin-bottom:8px"><strong>${dias.filter(x => x.fora).length}</strong> dia(s) fora da tolerância de ${fmtOrc(tol)} · diferença desses dias: <strong>${fmtOrc(tDif)}</strong> · coberta pela lista de cupons: <strong>${fmtOrc(tSoma)}</strong></div>`;
+  h += '<div class="tbl-wrap"><table class="fd-tbl" style="font-size:11px"><thead><tr><th>Dia</th><th>Vendas</th><th>Recebido</th><th>Diferença</th><th>Cupons listados</th><th>Sobra sem explicação</th><th>Situação</th></tr></thead><tbody>';
+  lista.forEach(x => {
+    const sit = x.ex && x.ex.estado === 'explicado' ? '<span style="color:#047857;font-weight:700">✓ Explicado</span>' : !x.fora ? '<span style="color:#047857">Dentro da tolerância</span>' : !x.tem ? '<span style="color:#B45309">Sem verificação gravada</span>' : Math.abs(x.sobra) <= tol ? '<span style="color:#047857">Coberto pela lista</span>' : '<span style="color:#B91C1C;font-weight:700">A verificar</span>';
+    h += `<tr onclick="fdAbrirDiaExplic('${x.data}')" style="cursor:pointer${_fdEx.aberto === x.data ? ';background:#EEF2FF' : ''}"><td><b>${_fdExBR(x.data)}</b></td><td class="mono">${fmtOrc(x.vendas)}</td><td class="mono">${fmtOrc(x.fech)}</td><td class="mono" style="color:${x.fora ? (x.dif < 0 ? 'var(--red)' : 'var(--amber)') : 'var(--green)'};font-weight:700">${fmtOrc(x.dif)}</td><td class="mono">${x.tem ? x.itens.filter(i => i.soma).length + ' · ' + fmtOrc(x.soma) : '—'}</td><td class="mono">${x.tem && x.fora ? fmtOrc(x.sobra) : '—'}</td><td style="text-align:left">${sit}</td></tr>`;
+    if (_fdEx.aberto === x.data) h += `<tr><td colspan="7" style="text-align:left;background:#F8FAFC">${_fdExDetalhe(x)}</td></tr>`;
+  });
+  h += '</tbody></table></div>';
+  el.innerHTML = h;
+}
+function fdAbrirDiaExplic(data) { _fdEx.aberto = _fdEx.aberto === data ? null : data; fdRenderExplic(false); }
+function _fdExDetalhe(x) {
+  const ex = x.ex || {}; const conf = ex.conf || {};
+  let h = `<div style="padding:6px 4px"><div style="font-size:12px;margin-bottom:6px"><strong>Dia ${_fdExBR(x.data)}</strong>: vendas ${fmtOrc(x.vendas)}, recebido ${fmtOrc(x.fech)}, diferença ${fmtOrc(x.dif)}.`;
+  if (!x.tem) h += ' <span style="color:#B45309">Este dia não tem verificação gravada. Importe o dia com todos os arquivos (cupons, Getnet e extrato do banco) para listar os cupons.</span></div>';
+  else if (!x.itens.length) h += ' Nenhum cupom sem pagamento foi encontrado neste dia. A diferença pode vir de lançamento manual (TEF do autoatendimento, funcionário, desconto), de iFood/99 ou de recebimento sem cupom.</div>';
+  else {
+    h += `</div><table class="fd-tbl" style="font-size:11px"><thead><tr><th>Conferido</th><th>Hora</th><th>Cupom</th><th>Operador</th><th>Tipo</th><th>Forma / motivo</th><th>Valor</th></tr></thead><tbody>` +
+      x.itens.map(i => `<tr><td><input type="checkbox" data-fdexk="${_fdExEsc(i.k)}" ${conf[i.k] ? 'checked' : ''}></td><td>${_fdExEsc(i.hora)}</td><td>${_fdExEsc(i.cupom)}</td><td style="text-align:left">${_fdExEsc(i.operador)}</td><td style="text-align:left">${i.tipo}</td><td style="text-align:left">${_fdExEsc(i.forma)}</td><td class="mono">${fmtOrc(i.valor)}</td></tr>`).join('') +
+      `</tbody></table><div style="font-size:11px;margin-top:4px">Soma dos cupons sem pagamento: <strong>${fmtOrc(x.soma)}</strong>` + (x.dif < 0 ? ` · sobra sem explicação: <strong>${fmtOrc(x.sobra)}</strong>` : '') + '</div>';
+  }
+  h += `<div style="display:flex;gap:10px;align-items:end;flex-wrap:wrap;margin-top:8px"><div style="flex:1;min-width:240px"><label class="form-label">Observação</label><input type="text" id="fdex-obs" maxlength="300" value="${_fdExEsc(ex.obs || '')}" style="width:100%;padding:6px 9px;border:1px solid var(--border);border-radius:6px;font-size:12px"></div>
+    <div><label class="form-label">Estado</label><select id="fdex-est" style="padding:6px 9px;border:1px solid var(--border);border-radius:6px;font-size:12px"><option value="verificar" ${ex.estado !== 'explicado' ? 'selected' : ''}>A verificar</option><option value="explicado" ${ex.estado === 'explicado' ? 'selected' : ''}>Explicado</option></select></div>
+    <button class="btn btn-gold" onclick="fdSalvarExplic('${x.data}')">Salvar</button></div>`;
+  if (ex.por) h += `<div style="font-size:10px;color:var(--text-2);margin-top:4px">Última edição: ${_fdExEsc(ex.por)} em ${_fdExEsc(String(ex.em || '').slice(0, 16).replace('T', ' '))}</div>`;
+  return h + '</div>';
+}
+async function fdSalvarExplic(data) {
+  if (!_sessaoValida()) { mostrarToast('Sessão expirada: nada foi salvo. Entre de novo.', 'erro'); return; }
+  const conf = {}; document.querySelectorAll('#fdex-corpo input[data-fdexk]').forEach(i => { if (i.checked) conf[i.dataset.fdexk] = true; });
+  const ev = { estado: document.getElementById('fdex-est').value, obs: document.getElementById('fdex-obs').value.trim(), conf, por: _usuarioAtual?.email || '', em: new Date().toISOString() };
+  try {
+    const row = _fdVerParaBanco(_fdEx.loja, { data, operador: '#expl', eventos: ev });
+    const { error } = await sb.from('verificacao_dia').upsert([row], { onConflict: 'id' });
+    if (error) throw error;
+    _fdEx.expl[data] = ev; mostrarToast('Explicação do dia ' + _fdExBR(data) + ' salva', 'ok'); fdRenderExplic(false);
+  } catch (e) { console.warn('Salvar explicação:', e); mostrarToast('⚠️ Explicação NÃO salva: ' + (e.message || e), 'erro'); }
+}
+function fdExportarExplic() {
+  if (_fdEx.loja !== _fdLoja || !_fdEx.mes) return;
+  const dias = _fdExDias().filter(x => x.fora);
+  const aoa = [['Dia', 'Diferença do dia', 'Hora', 'Cupom', 'Operador', 'Tipo', 'Forma / motivo', 'Valor', 'Conferido', 'Estado do dia', 'Observação']];
+  dias.forEach(x => {
+    const ex = x.ex || {}; const est = ex.estado === 'explicado' ? 'Explicado' : 'A verificar';
+    if (!x.itens.length) aoa.push([_fdExBR(x.data), x.dif, '', '', '', x.tem ? 'Nenhum cupom sem pagamento encontrado' : 'Sem verificação gravada', '', '', '', est, ex.obs || '']);
+    x.itens.forEach(i => aoa.push([_fdExBR(x.data), x.dif, i.hora, i.cupom, i.operador, i.tipo, i.forma, i.valor, (ex.conf || {})[i.k] ? 'Sim' : '', est, ex.obs || '']));
+  });
+  const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'Cupons sem pagamento');
+  XLSX.writeFile(wb, `explicacao-diferencas-${_fdEx.loja}-${_fdEx.mes}.xlsx`);
+}
+
 
 function fdExportarVerificacao(daImportacao) {
   const R = daImportacao === false ? _fdHist.R : _fdImp.resultado?.risco; if (!R) return;
