@@ -8225,7 +8225,7 @@ async function _fdBuscarBancoAPI() {
     const de = dts[0], ate0 = _fdDiasDepois(dts[dts.length - 1], FD_PIX_JANELA + 2), ate = ate0 < hojeISO ? ate0 : hojeISO;
     const loja = _fdSemAcento(_fdLoja); const pix = []; let lidos = 0, ultimo = '';
     for (let p = 0; p < 40; p++) {
-      const r = await sb.from('robo_lancamentos_banco').select('data,historico,valor,empresa').eq('banco', 'SANTANDER').gt('valor', 0).gte('data', de).lte('data', ate).order('id').range(p * 1000, p * 1000 + 999);
+      const r = await Promise.race([sb.from('robo_lancamentos_banco').select('data,historico,valor,empresa').eq('banco', 'SANTANDER').gt('valor', 0).gte('data', de).lte('data', ate).order('id').range(p * 1000, p * 1000 + 999), new Promise((_, rej) => setTimeout(() => rej(new Error('tempo esgotado (20 s) ao ler o extrato na nuvem')), 20000))]);
       if (r.error) throw new Error(r.error.message || r.error.code);
       (r.data || []).forEach(x => {
         if (!_fdSemAcento(x.empresa).includes(loja)) return;
@@ -8624,6 +8624,9 @@ function fdExportarSemGetnet() {
 }
 
 async function fdGravarImportacao() {
+  try { await _fdGravarImportacaoImpl(); } catch (e) { console.error('Gravar importação:', e); mostrarToast('Não consegui gravar: ' + (e && e.message || e) + '. Atualize a página (F5) e tente de novo.', 'erro'); }
+}
+async function _fdGravarImportacaoImpl() {
   const res = _fdImp.resultado; if (!res || !res.dias.length) return;
   if (_fdLoja === 'GRUPO') return;
   const sobrescrever = document.getElementById('fdimp-over').checked;
